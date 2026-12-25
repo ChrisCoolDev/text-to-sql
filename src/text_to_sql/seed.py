@@ -6,7 +6,7 @@ import hashlib
 import json
 import random
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -18,7 +18,7 @@ from text_to_sql.config import DatabaseConfig
 from text_to_sql.schema import CORE_TABLES, apply_core_schema
 
 SEED_VALUE = 20260411
-BASE_TIME = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+BASE_TIME = datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
 
 
 @dataclass(frozen=True)
