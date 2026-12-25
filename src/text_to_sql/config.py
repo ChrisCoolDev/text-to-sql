@@ -9,7 +9,7 @@ from urllib.parse import quote_plus
 from dotenv import load_dotenv
 
 DEFAULT_STATEMENT_TIMEOUT_MS = 5000
-DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 @dataclass(frozen=True)

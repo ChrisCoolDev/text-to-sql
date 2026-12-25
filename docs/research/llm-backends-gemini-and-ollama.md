@@ -14,7 +14,8 @@ Quels sont le SDK officiel, la forme d'appel d'outils (function calling), les id
 - Ollama expose le tool calling en local sur `POST http://localhost:11434/api/chat` (et un endpoint compatible OpenAI `/v1/chat/completions`) via un tableau `tools` de format JSON Schema ; le modèle répond dans `message.tool_calls` (`function.name`, `function.arguments`) et reçoit le retour dans un message `{"role": "tool", "tool_name": ..., "content": ...}` - `https://github.com/ollama/ollama/blob/main/docs/api.md`.
 - Sur la machine locale, `ollama` est installé (`/opt/homebrew/bin/ollama`) sans modèle téléchargé, sur un Apple M1 avec 8 Go de RAM (`sysctl hw.memsize` = `8589934592`) - vérifié par exécution locale.
 
+- Vérifié sur la clé `GEMINI_API_KEY` locale avec `google-genai==3.12.0` (API `v1`) : `gemini-flash-latest` et `gemini-2.5-flash` renvoient `404 NOT_FOUND`, tandis que `gemini-3.5-flash-lite` répond en ~3,8 s (`1466/11` tokens) et devient le modèle par défaut du projet (`gemini-3.8-flash` est disponible mais très lent : ~10 min sur un appel simple).
+
 ## Unverified
 
-- L'identifiant de modèle exact accessible sur la clé `GEMINI_API_KEY` de l'utilisateur et son quota effectif (free tier vs crédits Google AI Pro) - à vérifier par un appel `client.models.list()` et une requête test dès que la clé `.env` est configurée.
 - La qualité réelle du tool calling d'un modèle local 3B–4B dans Ollama sur 8 Go RAM en parallèle de Docker Postgres - à vérifier empiriquement par un run du harnais sur Ollama une fois l'adaptateur en place.

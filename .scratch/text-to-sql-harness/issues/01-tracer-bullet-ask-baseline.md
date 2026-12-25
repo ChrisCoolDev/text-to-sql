@@ -13,7 +13,7 @@
 - [x] L'environnement Python 3.12 (`uv`), le conteneur PostgreSQL Docker et la commande `seed --profile small` créent les 5 tables cœur, chargent des données déterministes couvrant **Palier d'adhésion**, **Membre**, **Administrateur**, **Projet** (libellé multilingue `JSONB`), **Investissement comptabilisé** (et statuts `pending`/`cancelled`/`refunded`, plusieurs devises), et deux exécutions consécutives produisent exactement les mêmes comptages et empreintes - checked by: `uv run --frozen text-to-sql seed --profile small` exécuté deux fois consécutives (500 lignes et empreintes SHA-256 identiques) + `tests/test_seed_and_executor.py` (6 tests de seed/invariants métier au vert).
 - [x] Le rôle PostgreSQL lecture seule bloque toute écriture (`INSERT`, `UPDATE`, `DELETE`, DDL, CTE modifiante), toute lecture de `users.password` ou `users.remember_token`, et toute requête dépassant 5 secondes sans altérer l'état de la base - checked by: `tests/test_seed_and_executor.py` contre PostgreSQL Docker (`postgres:16-alpine`), couvrant écritures, DDL, `CREATE TEMP TABLE`, CTE modifiante, tentatives multi-instructions (`SET LOCAL statement_timeout = '0'; ...`, `ROLLBACK; SET TRANSACTION READ WRITE; ...`), lectures de colonnes secrètes / `SELECT * FROM users`, et timeout réel de 5 secondes (`pgcode == '57014'`).
 - [x] L'orchestrateur `ask(question, mode="baseline")` avec un client LLM scripté exécute le SQL généré contre PostgreSQL Docker, retourne le SQL, les lignes de résultat et la trace, et propage proprement les erreurs SQL ou violations de sécurité - checked by: `tests/test_ask_baseline.py` (8 tests au vert : blocs `sql`/`postgresql`/`postgres`/nus, repli JSONB `fr`→`en`, refus explicite, erreur SQL, violations de sécurité).
-- [x] L'adaptateur Google Gemini (`google-genai`) respecte le contrat fournisseur, gère le backoff sur erreur `429` et permet d'exécuter `ask --mode baseline` depuis la CLI - checked by: `tests/test_gemini_adapter.py` (7 tests de contrat sur `GenerateContentResponse` et `ClientError(429)` réels de `google-genai`, backoff exponentiel, erreurs transport réseau) et `tests/test_cli.py` (4 tests smoke CLI). Vérification manuelle en direct contre l'API Gemini sautée car `GEMINI_API_KEY` est absent de l'environnement local (cas prévu par le critère).
+- [x] L'adaptateur Google Gemini (`google-genai`) respecte le contrat fournisseur, gère le backoff sur erreur `429` et permet d'exécuter `ask --mode baseline` depuis la CLI - checked by: `tests/test_gemini_adapter.py` (7 tests de contrat sur `GenerateContentResponse` et `ClientError(429)` réels de `google-genai`, backoff exponentiel, erreurs transport réseau), `tests/test_cli.py` (4 tests smoke CLI), et exécution réelle de la CLI contre Google Gemini (`gemini-3.5-flash-lite`, 3,8 s, exit code 0).
 - [x] Le script de vérification du dépôt exécute le typecheck et toute la suite de tests au vert - checked by: `./checks.sh` (code de sortie `0`).
 
 ## Evidence
@@ -70,9 +70,22 @@ Seed profile=small total_rows=500
   investments  rows= 350 sha256=48cf1a3d083c0598
 ```
 
-### Éléments sautés (règle 6)
+### Vérification manuelle en direct contre l'API Google Gemini (`gemini-3.5-flash-lite`)
 
-- Vérification manuelle de `text-to-sql ask --mode baseline` contre l'API Google Gemini réelle : sautée car `GEMINI_API_KEY` est non définie dans l'environnement local (couverte par les tests de contrat sur types réels `google-genai` et les tests CLI sur le seam `ask`).
+```text
+$ uv run --frozen text-to-sql ask "Combien y a-t-il de membres inscrits ?" --mode baseline --model gemini-3.5-flash-lite
+SQL:
+SELECT count(*) FROM users;
+
+Resultat:
+count
+-----
+60
+
+Trace: mode=baseline model=gemini-3.5-flash-lite latency=3857.4ms tokens=1466/11 steps=[llm_call(3804.3ms, ok=True), sql_execution(24.2ms, ok=True)]
+```
+
+*(Fait notable : sans le glossaire, le modèle compte les 60 `users` au lieu des 55 **Membres** `role = 'member'`, illustrant concrètement l'intérêt du harnais et du glossaire.)*
 
 ## Review
 
