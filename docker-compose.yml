@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: text_to_sql_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-c360_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-c360_admin_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-crowd_investing}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-c360_admin} -d ${POSTGRES_DB:-crowd_investing}"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
