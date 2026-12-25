@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Workflow guardrail, run by git before every commit.
+#   git config core.hooksPath .workflow/scripts/hooks
+set -uo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root" || exit 1
+
+# Never commit a secrets file.
+staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+if printf '%s\n' "$staged" | grep -qE '(^|/)\.env$|(^|/)\.env\.(local|production|prod|dev|development)$'; then
+  echo "workflow: refusing to commit a .env file. Stage .env.example instead." >&2
+  exit 1
+fi
+
+# Gate G5: the project's own checks, before the commit exists.
+if [ -x ./checks.sh ]; then
+  echo "workflow: running ./checks.sh"
+  if ! ./checks.sh; then
+    echo "workflow: checks failed, commit refused. Fix, or explain why not in the ticket." >&2
+    exit 1
+  fi
+else
+  echo "workflow: no ./checks.sh, nothing to run"
+fi
+
+# Report the artifacts, without blocking on them.
+if [ -x ./.workflow/scripts/gate-check.sh ]; then
+  ./.workflow/scripts/gate-check.sh >/dev/null 2>&1 || echo "workflow: some artifacts are missing or unfilled (run ./.workflow/scripts/gate-check.sh)"
+fi
+
+exit 0
