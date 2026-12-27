@@ -6,6 +6,7 @@ import re
 
 import pytest
 
+from tests.expected_schema import AUTHORIZED_17_TABLES
 from tests.fakes import ScriptedLLM
 from text_to_sql.ask import ask
 from text_to_sql.db import DatabaseExecutor
@@ -41,10 +42,19 @@ def test_ask_baseline_executes_fenced_sql_and_hides_secret_columns_from_prompt(
     assert [step.kind for step in result.trace] == ["llm_call", "sql_execution"]
 
     prompt_blob = "\n".join(msg.content for msg in llm.received_messages[0])
-    for table in ("statuses", "users", "profiles", "projects", "investments"):
-        assert re.search(rf"\b{table}\b", prompt_blob) is not None
-    assert re.search(r"\bremember_token\b", prompt_blob) is None
-    assert re.search(r"\bpassword\b", prompt_blob) is None
+    for table in AUTHORIZED_17_TABLES:
+        assert re.search(rf"TABLE\s+{table}\b", prompt_blob) is not None
+    for authorized_col in (
+        "token_balance",
+        "rejection_reason",
+        "expires_at",
+        "identity_type",
+        "current_participants",
+        "balance_before",
+    ):
+        assert re.search(rf"\b{authorized_col}\b", prompt_blob) is not None
+    for secret in ("remember_token", "password", "two_factor_auths", "payment_details"):
+        assert re.search(rf"\b{secret}\b", prompt_blob) is None
 
 
 def test_ask_baseline_executes_raw_sql_for_multilingual_fallback(
@@ -112,12 +122,82 @@ def test_ask_baseline_propagates_sql_error(executor: DatabaseExecutor) -> None:
     assert [step.kind for step in result.trace] == ["llm_call", "sql_execution"]
 
 
+def test_ask_baseline_executes_queries_across_new_domain_tables(
+    executor: DatabaseExecutor,
+) -> None:
+    payout_res = ask(
+        "Combien de demandes de retrait par statut ?",
+        executor=executor,
+        llm=ScriptedLLM(
+            [
+                "SELECT status, COUNT(*) AS nb FROM payout_requests GROUP BY status ORDER BY status"
+            ]
+        ),
+        mode="baseline",
+    )
+    assert payout_res.ok
+    assert payout_res.columns == ("status", "nb")
+    assert payout_res.rows == (
+        ("approved", 5),
+        ("paid", 5),
+        ("pending", 5),
+        ("rejected", 5),
+    )
+
+    event_res = ask(
+        "Quel est le titre de l'événement 12 ?",
+        executor=executor,
+        llm=ScriptedLLM(
+            [
+                "SELECT COALESCE(title->>'fr', title->>'en') AS event_title FROM events WHERE id = 12"
+            ]
+        ),
+        mode="baseline",
+    )
+    assert event_res.ok
+    assert event_res.columns == ("event_title",)
+    assert event_res.rows == (("North America Investor Summit #12",),)
+
+    sub_res = ask(
+        "Combien d'abonnements actifs par type ?",
+        executor=executor,
+        llm=ScriptedLLM(
+            [
+                "SELECT type, COUNT(*) AS nb FROM user_subscriptions WHERE is_active = true GROUP BY type ORDER BY type"
+            ]
+        ),
+        mode="baseline",
+    )
+    assert sub_res.ok
+    assert sub_res.columns == ("type", "nb")
+    assert [row[0] for row in sub_res.rows] == ["annual", "lifetime"]
+    assert all(row[1] > 0 for row in sub_res.rows)
+
+    wallet_res = ask(
+        "Solde total des portefeuilles par devise ?",
+        executor=executor,
+        llm=ScriptedLLM(
+            [
+                "SELECT currency, SUM(balance) AS total_fiat FROM wallets GROUP BY currency ORDER BY currency"
+            ]
+        ),
+        mode="baseline",
+    )
+    assert wallet_res.ok
+    assert wallet_res.columns == ("currency", "total_fiat")
+    assert [row[0] for row in wallet_res.rows] == ["CAD", "EUR", "USD"]
+    assert all(row[1] > 0 for row in wallet_res.rows)
+
+
 def test_ask_baseline_propagates_safety_violation_for_writes_and_secrets(
     executor: DatabaseExecutor,
 ) -> None:
     for bad_sql in (
         "DELETE FROM investments WHERE id = 1",
         "SELECT password FROM users LIMIT 1",
+        "SELECT code FROM two_factor_auths LIMIT 1",
+        "SELECT payment_details FROM payout_requests LIMIT 1",
+        "SELECT * FROM payout_requests LIMIT 1",
     ):
         llm = ScriptedLLM([bad_sql])
         result = ask(

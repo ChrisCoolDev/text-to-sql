@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 
+from tests.expected_schema import ALL_18_TABLES
 from tests.fakes import ScriptedLLM
 from text_to_sql.cli import run_cli
 from text_to_sql.config import Settings
@@ -29,7 +30,7 @@ def test_cli_seed_small_is_repeatable_and_prints_counts_and_fingerprints(
     assert err1.getvalue() == ""
     assert err2.getvalue() == ""
     assert out1.getvalue() == out2.getvalue()
-    for table in ("statuses", "users", "profiles", "projects", "investments"):
+    for table in sorted(ALL_18_TABLES):
         assert table in out1.getvalue()
 
 

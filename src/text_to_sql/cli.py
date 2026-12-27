@@ -134,7 +134,7 @@ def run_cli(
         )
         for table, count in report.table_counts.items():
             fp = report.table_fingerprints[table][:16]
-            print(f"  {table:12s} rows={count:4d} sha256={fp}", file=stdout)
+            print(f"  {table:21s} rows={count:4d} sha256={fp}", file=stdout)
         return 0
 
     if args.command == "ask":
