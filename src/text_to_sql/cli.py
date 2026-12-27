@@ -1,19 +1,30 @@
-"""CLI entrypoint seam (Seam 4): seed and ask commands."""
+"""CLI entrypoint seam (Seam 4): seed, ask, and eval commands."""
 
 from __future__ import annotations
 
 import argparse
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, Literal, TextIO
 
 from text_to_sql.ask import AskResult, ask
 from text_to_sql.config import Settings, load_settings
 from text_to_sql.db import DatabaseExecutor
+from text_to_sql.evaluation import (
+    ALL_EVAL_OUTCOMES,
+    DEFAULT_OUTPUT_DIR,
+    EvalReport,
+    OracleExecutionError,
+    load_benchmark,
+    run_eval,
+)
 from text_to_sql.llm import GeminiClient, LLMClient, LLMError
 from text_to_sql.seed import seed_database
 
 LLMFactory = Callable[[Settings, str | None], LLMClient]
+_SUPPORTED_MODES: tuple[str, ...] = ("baseline",)
+_SUPPORTED_SEED_PROFILES: tuple[str, ...] = ("small",)
 
 
 def _default_llm_factory(settings: Settings, model_override: str | None) -> LLMClient:
@@ -21,6 +32,32 @@ def _default_llm_factory(settings: Settings, model_override: str | None) -> LLMC
         api_key=settings.gemini_api_key,
         model=model_override or settings.gemini_model,
     )
+
+
+def _init_llm_and_executor(
+    cfg: Settings,
+    model_override: str | None,
+    llm_factory: LLMFactory | None,
+    *,
+    stderr: TextIO,
+) -> tuple[LLMClient, DatabaseExecutor] | None:
+    factory = llm_factory if llm_factory is not None else _default_llm_factory
+    try:
+        llm = factory(cfg, model_override)
+    except ValueError as exc:
+        print(f"Erreur de configuration : {exc}", file=stderr)
+        return None
+    executor = DatabaseExecutor(
+        readonly_dsn=cfg.db.readonly_dsn,
+        statement_timeout_ms=cfg.db.statement_timeout_ms,
+    )
+    return llm, executor
+
+
+def _format_tokens(prompt_tokens: int | None, completion_tokens: int | None) -> str:
+    if prompt_tokens is not None or completion_tokens is not None:
+        return f"tokens={prompt_tokens}/{completion_tokens}"
+    return "tokens=n/a"
 
 
 def _format_table(columns: tuple[str, ...], rows: tuple[tuple[Any, ...], ...]) -> str:
@@ -60,11 +97,7 @@ def _print_ask_result(result: AskResult, *, stdout: TextIO, stderr: TextIO) -> N
                 file=stderr,
             )
 
-    tokens = (
-        f"tokens={result.prompt_tokens}/{result.completion_tokens}"
-        if result.prompt_tokens is not None or result.completion_tokens is not None
-        else "tokens=n/a"
-    )
+    tokens = _format_tokens(result.prompt_tokens, result.completion_tokens)
     steps_summary = ", ".join(
         f"{step.kind}({step.latency_ms:.1f}ms, ok={step.ok})"
         for step in result.trace
@@ -74,6 +107,50 @@ def _print_ask_result(result: AskResult, *, stdout: TextIO, stderr: TextIO) -> N
         f"latency={result.latency_ms:.1f}ms {tokens} steps=[{steps_summary}]",
         file=stdout,
     )
+
+
+def _print_eval_report(report: EvalReport, *, stdout: TextIO) -> None:
+    cfg = report.config
+    summary = report.summary
+    pct = summary.exact_match_rate * 100.0
+    tokens = _format_tokens(summary.total_prompt_tokens, summary.total_completion_tokens)
+    print(
+        f"Evaluation [{cfg.benchmark_name}] mode={cfg.mode} model={cfg.model} "
+        f"glossary={cfg.with_glossary} seed={cfg.seed_profile} git={cfg.git_revision}",
+        file=stdout,
+    )
+    print(
+        f"Exact Match: {summary.exact_match_count}/{summary.total_questions} ({pct:.1f}%) "
+        f"| latency={summary.total_latency_ms:.1f}ms (avg {summary.avg_latency_ms:.1f}ms) "
+        f"| {tokens}",
+        file=stdout,
+    )
+
+    taxonomy_rows = tuple(
+        (
+            outcome,
+            summary.outcome_counts[outcome],
+            f"{(summary.outcome_counts[outcome] / summary.total_questions) * 100.0:.1f}%",
+        )
+        for outcome in ALL_EVAL_OUTCOMES
+    )
+    print("\nTaxonomie d'erreurs:", file=stdout)
+    print(_format_table(("categorie", "count", "pct"), taxonomy_rows), file=stdout)
+
+    failures = [res for res in report.results if res.outcome != "exact_match"]
+    if failures:
+        print("\nDetail des echecs:", file=stdout)
+        for fail in failures:
+            detail = (
+                f"refus={fail.refusal_reason}"
+                if fail.refused
+                else (fail.error_message or fail.predicted_sql or "(vide)")
+            )
+            print(f"  - [{fail.outcome}] {fail.id}: {fail.question}", file=stdout)
+            print(f"      -> {detail}", file=stdout)
+
+    if report.report_path is not None:
+        print(f"\nRapport JSON: {report.report_path}", file=stdout)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -89,7 +166,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     seed_parser.add_argument(
         "--profile",
-        choices=("small",),
+        choices=_SUPPORTED_SEED_PROFILES,
         default="small",
         help="Profil de données déterministe à charger",
     )
@@ -101,7 +178,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ask_parser.add_argument("question", help="Question en langage naturel")
     ask_parser.add_argument(
         "--mode",
-        choices=("baseline",),
+        choices=_SUPPORTED_MODES,
         default="baseline",
         help="Mode d'exécution",
     )
@@ -109,6 +186,38 @@ def _build_parser() -> argparse.ArgumentParser:
         "--model",
         default=None,
         help="Identifiant du modèle LLM (par défaut GEMINI_MODEL)",
+    )
+
+    eval_parser = subparsers.add_parser(
+        "eval",
+        help="Exécute le harnais d'évaluation sur un benchmark contre PostgreSQL",
+    )
+    eval_parser.add_argument(
+        "--mode",
+        choices=_SUPPORTED_MODES,
+        default="baseline",
+        help="Mode d'exécution à évaluer",
+    )
+    eval_parser.add_argument(
+        "--model",
+        default=None,
+        help="Identifiant du modèle LLM (par défaut GEMINI_MODEL)",
+    )
+    eval_parser.add_argument(
+        "--benchmark",
+        default=None,
+        help="Chemin vers un fichier JSON de benchmark (par défaut : jeu initial cœur)",
+    )
+    eval_parser.add_argument(
+        "--seed-profile",
+        choices=_SUPPORTED_SEED_PROFILES,
+        default="small",
+        help="Profil de données supposé chargé dans PostgreSQL (consigné dans le rapport)",
+    )
+    eval_parser.add_argument(
+        "--output-dir",
+        default=str(DEFAULT_OUTPUT_DIR),
+        help="Répertoire de sauvegarde du rapport JSON horodaté (par défaut : runs/)",
     )
     return parser
 
@@ -138,17 +247,10 @@ def run_cli(
         return 0
 
     if args.command == "ask":
-        factory = llm_factory if llm_factory is not None else _default_llm_factory
-        try:
-            llm = factory(cfg, args.model)
-        except ValueError as exc:
-            print(f"Erreur de configuration : {exc}", file=stderr)
+        initialized = _init_llm_and_executor(cfg, args.model, llm_factory, stderr=stderr)
+        if initialized is None:
             return 2
-
-        executor = DatabaseExecutor(
-            readonly_dsn=cfg.db.readonly_dsn,
-            statement_timeout_ms=cfg.db.statement_timeout_ms,
-        )
+        llm, executor = initialized
         try:
             result = ask(args.question, executor=executor, llm=llm, mode=args.mode)
         except LLMError as exc:
@@ -157,6 +259,43 @@ def run_cli(
 
         _print_ask_result(result, stdout=stdout, stderr=stderr)
         return 0 if result.ok else 1
+
+    if args.command == "eval":
+        benchmark_path = Path(args.benchmark) if args.benchmark is not None else None
+        try:
+            dataset = load_benchmark(benchmark_path)
+        except ValueError as exc:
+            print(f"Erreur de benchmark : {exc}", file=stderr)
+            return 2
+
+        initialized = _init_llm_and_executor(cfg, args.model, llm_factory, stderr=stderr)
+        if initialized is None:
+            return 2
+        llm, executor = initialized
+
+        mode_arg: Literal["baseline"] = args.mode
+        try:
+            eval_report = run_eval(
+                dataset.questions,
+                executor=executor,
+                runner=lambda question: ask(
+                    question,
+                    executor=executor,
+                    llm=llm,
+                    mode=mode_arg,
+                ),
+                mode=mode_arg,
+                with_glossary=False,
+                seed_profile=args.seed_profile,
+                benchmark_name=dataset.name,
+                output_dir=Path(args.output_dir),
+            )
+        except (LLMError, OracleExecutionError, OSError) as exc:
+            print(f"Erreur d'évaluation : {exc}", file=stderr)
+            return 1
+
+        _print_eval_report(eval_report, stdout=stdout)
+        return 0
 
     return 2
 
