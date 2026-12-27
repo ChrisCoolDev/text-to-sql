@@ -260,3 +260,41 @@ def test_cli_eval_returns_error_on_missing_key_or_invalid_benchmark(
     )
     assert code4 == 1
     assert "Erreur d'évaluation" in err4.getvalue()
+
+
+def test_cli_eval_accepts_large_seed_profile_flag(
+    settings: Settings,
+    seeded_small: SeedReport,
+    tmp_path: Path,
+) -> None:
+    _ = seeded_small
+    eval_out, eval_err = io.StringIO(), io.StringIO()
+    benchmark = load_benchmark()
+    ok_answers = [
+        "REFUSAL: secret" if q.unanswerable else (q.oracle_sql or "")
+        for q in benchmark.questions
+    ]
+
+    eval_code = run_cli(
+        [
+            "eval",
+            "--mode",
+            "baseline",
+            "--seed-profile",
+            "large",
+            "--output-dir",
+            str(tmp_path),
+        ],
+        settings=settings,
+        llm_factory=lambda _s, _m: ScriptedLLM(ok_answers, model="scripted-large"),
+        stdout=eval_out,
+        stderr=eval_err,
+    )
+    assert eval_code == 0
+    assert eval_err.getvalue() == ""
+    assert "seed=large" in eval_out.getvalue()
+
+    json_files = list(tmp_path.glob("*.json"))
+    assert len(json_files) == 1
+    payload = json.loads(json_files[0].read_text(encoding="utf-8"))
+    assert payload["config"]["seed_profile"] == "large"

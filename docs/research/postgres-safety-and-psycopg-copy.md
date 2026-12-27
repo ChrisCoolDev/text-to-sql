@@ -12,7 +12,8 @@ Comment PostgreSQL applique-t-il `GRANT SELECT` au niveau colonne, `default_tran
 - `psycopg` v3 fournit le gestionnaire de contexte `cursor.copy("COPY table (cols) FROM STDIN")` pour charger rapidement des centaines de milliers de lignes côté client sans privilège superuser serveur - documentation Psycopg 3 (`https://www.psycopg.org/psycopg3/docs/basic/copy.html`).
 - `psycopg` v3 mappe les erreurs PostgreSQL sur des exceptions typées exploitables par le harnais : `psycopg.errors.InsufficientPrivilege`, `psycopg.errors.ReadOnlySqlTransaction`, `psycopg.errors.QueryCanceled` (timeout de requête) - documentation Psycopg 3 (`https://www.psycopg.org/psycopg3/docs/api/errors.html`).
 - Docker `29.1.3` (client et démon) est opérationnel sur la machine locale - vérifié par `docker version` et `docker info`.
+- Chargement du profil `large` (442 632 lignes réparties sur les 18 tables métier, incluant recréation du schéma/rôle lecture seule, `psycopg` `cursor.copy()` `COPY FROM STDIN`, réinitialisation des séquences, `ANALYZE` et calcul des empreintes SHA-256 côté PostgreSQL) dans le conteneur `postgres:16-alpine` sur Apple M1 8 Go RAM : **13,21 s** en temps réel (`user 2,86 s`, `sys 0,18 s`) ; profil `small` (821 lignes) : **0,82 s** (`user 0,38 s`, `sys 0,05 s`) - vérifié par `/usr/bin/time -p uv run --frozen text-to-sql seed --profile large` et `/usr/bin/time -p uv run --frozen text-to-sql seed --profile small`.
 
 ## Unverified
 
-- Le temps exact de chargement de ~350k–500k lignes via `psycopg` `cursor.copy()` dans le conteneur `postgres:16-alpine` sur Apple M1 8 Go RAM - à mesurer lors de l'implémentation du seeder (Ticket 01/02).
+- Aucun élément restant non vérifié pour cette note.

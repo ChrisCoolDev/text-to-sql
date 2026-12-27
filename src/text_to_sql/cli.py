@@ -20,11 +20,10 @@ from text_to_sql.evaluation import (
     run_eval,
 )
 from text_to_sql.llm import GeminiClient, LLMClient, LLMError
-from text_to_sql.seed import seed_database
+from text_to_sql.seed import SEED_PROFILES, SeedProfile, seed_database
 
 LLMFactory = Callable[[Settings, str | None], LLMClient]
 _SUPPORTED_MODES: tuple[str, ...] = ("baseline",)
-_SUPPORTED_SEED_PROFILES: tuple[str, ...] = ("small",)
 
 
 def _default_llm_factory(settings: Settings, model_override: str | None) -> LLMClient:
@@ -166,7 +165,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     seed_parser.add_argument(
         "--profile",
-        choices=_SUPPORTED_SEED_PROFILES,
+        choices=SEED_PROFILES,
         default="small",
         help="Profil de données déterministe à charger",
     )
@@ -210,7 +209,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     eval_parser.add_argument(
         "--seed-profile",
-        choices=_SUPPORTED_SEED_PROFILES,
+        choices=SEED_PROFILES,
         default="small",
         help="Profil de données supposé chargé dans PostgreSQL (consigné dans le rapport)",
     )
@@ -235,7 +234,7 @@ def run_cli(
     cfg = settings if settings is not None else load_settings()
 
     if args.command == "seed":
-        profile: Literal["small"] = args.profile
+        profile: SeedProfile = args.profile
         report = seed_database(db=cfg.db, profile=profile)
         print(
             f"Seed profile={report.profile} total_rows={report.total_rows}",
@@ -243,7 +242,7 @@ def run_cli(
         )
         for table, count in report.table_counts.items():
             fp = report.table_fingerprints[table][:16]
-            print(f"  {table:21s} rows={count:4d} sha256={fp}", file=stdout)
+            print(f"  {table:21s} rows={count:6d} sha256={fp}", file=stdout)
         return 0
 
     if args.command == "ask":
