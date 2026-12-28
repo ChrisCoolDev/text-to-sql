@@ -1,4 +1,4 @@
-"""CLI entrypoint seam (Seam 4): seed, ask, and eval commands."""
+"""CLI entrypoint seam (Seam 4): seed, ask, eval, and compare commands."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from text_to_sql.ask import SUPPORTED_MODES, AskMode, AskResult, ask
+from text_to_sql.compare import QuestionDiff, RunComparison, RunMeta, compare_runs
 from text_to_sql.config import Settings, load_settings
 from text_to_sql.db import DatabaseExecutor
 from text_to_sql.evaluation import (
@@ -182,6 +183,126 @@ def _print_eval_report(report: EvalReport, *, stdout: TextIO) -> None:
         print(f"\nRapport JSON: {report.report_path}", file=stdout)
 
 
+def _fmt_signed_int(value: int | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:+d}"
+
+
+def _fmt_opt_int(value: int | None) -> str:
+    return "n/a" if value is None else str(value)
+
+
+def _fmt_run_header(label: str, meta: RunMeta) -> str:
+    cfg = meta.config
+    return (
+        f"{label}: mode={cfg.mode} model={cfg.model} glossary={cfg.with_glossary} "
+        f"seed={cfg.seed_profile} benchmark={cfg.benchmark_name} "
+        f"git={cfg.git_revision} ts={meta.timestamp_utc}"
+    )
+
+
+def _fmt_exact_match(count: int, total: int, rate: float) -> str:
+    return f"{count}/{total} ({rate * 100.0:.1f}%)"
+
+
+def _print_question_diff_section(
+    title: str,
+    diffs: Sequence[QuestionDiff],
+    *,
+    stdout: TextIO,
+) -> None:
+    print(f"\n{title} ({len(diffs)}):", file=stdout)
+    if not diffs:
+        print("  (aucun)", file=stdout)
+        return
+    for diff in diffs:
+        print(
+            f"  - {diff.id} [{diff.outcome_a} -> {diff.outcome_b}]: {diff.question}",
+            file=stdout,
+        )
+        detail = diff.detail_b or diff.sql_b
+        if detail:
+            lines = detail.splitlines()
+            print(f"      -> {lines[0]}", file=stdout)
+            for continuation in lines[1:]:
+                print(f"         {continuation}", file=stdout)
+
+
+def _print_comparison(comp: RunComparison, *, stdout: TextIO) -> None:
+    print(_fmt_run_header("Run A", comp.run_a), file=stdout)
+    print(_fmt_run_header("Run B", comp.run_b), file=stdout)
+
+    if comp.warnings:
+        print("\nAvertissements:", file=stdout)
+        for warning in comp.warnings:
+            print(f"  ! {warning}", file=stdout)
+
+    em_a = _fmt_exact_match(
+        comp.exact_match_count.value_a,
+        comp.run_a.total_questions,
+        comp.exact_match_rate.value_a,
+    )
+    em_b = _fmt_exact_match(
+        comp.exact_match_count.value_b,
+        comp.run_b.total_questions,
+        comp.exact_match_rate.value_b,
+    )
+    em_delta = (
+        f"{comp.exact_match_count.delta:+d} "
+        f"({comp.exact_match_rate.delta * 100.0:+.1f} pp)"
+    )
+    metrics_rows = (
+        ("Exact Match", em_a, em_b, em_delta),
+        (
+            "Latence totale",
+            f"{comp.total_latency_ms.value_a:.1f}ms",
+            f"{comp.total_latency_ms.value_b:.1f}ms",
+            f"{comp.total_latency_ms.delta:+.1f}ms",
+        ),
+        (
+            "Latence moyenne",
+            f"{comp.avg_latency_ms.value_a:.1f}ms",
+            f"{comp.avg_latency_ms.value_b:.1f}ms",
+            f"{comp.avg_latency_ms.delta:+.1f}ms",
+        ),
+        (
+            "Tokens prompt",
+            _fmt_opt_int(comp.prompt_tokens.value_a),
+            _fmt_opt_int(comp.prompt_tokens.value_b),
+            _fmt_signed_int(comp.prompt_tokens.delta),
+        ),
+        (
+            "Tokens completion",
+            _fmt_opt_int(comp.completion_tokens.value_a),
+            _fmt_opt_int(comp.completion_tokens.value_b),
+            _fmt_signed_int(comp.completion_tokens.delta),
+        ),
+    )
+    print("\nMetriques globales:", file=stdout)
+    print(_format_table(("metrique", "run_a", "run_b", "delta"), metrics_rows), file=stdout)
+
+    taxonomy_rows = tuple(
+        (
+            outcome,
+            comp.outcome_deltas[outcome].value_a,
+            comp.outcome_deltas[outcome].value_b,
+            _fmt_signed_int(comp.outcome_deltas[outcome].delta),
+        )
+        for outcome in ALL_EVAL_OUTCOMES
+    )
+    print("\nEvolution par categorie d'erreur:", file=stdout)
+    print(_format_table(("categorie", "run_a", "run_b", "delta"), taxonomy_rows), file=stdout)
+
+    _print_question_diff_section("Regressions", comp.regressions, stdout=stdout)
+    _print_question_diff_section("Gains", comp.gains, stdout=stdout)
+    _print_question_diff_section(
+        "Changements de categorie d'erreur",
+        comp.error_category_changes,
+        stdout=stdout,
+    )
+
+
 def _add_glossary_flags(subparser: argparse.ArgumentParser) -> None:
     group = subparser.add_mutually_exclusive_group()
     group.add_argument(
@@ -267,6 +388,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_OUTPUT_DIR),
         help="Répertoire de sauvegarde du rapport JSON horodaté (par défaut : runs/)",
     )
+
+    compare_parser = subparsers.add_parser(
+        "compare",
+        help="Compare deux rapports JSON de runs d'évaluation (régressions, gains, métriques)",
+    )
+    compare_parser.add_argument("run_a", help="Chemin vers le rapport JSON de référence (A)")
+    compare_parser.add_argument("run_b", help="Chemin vers le rapport JSON candidat (B)")
     return parser
 
 
@@ -280,6 +408,16 @@ def run_cli(
 ) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv))
+
+    if args.command == "compare":
+        try:
+            comparison = compare_runs(Path(args.run_a), Path(args.run_b))
+        except ValueError as exc:
+            print(f"Erreur de comparaison : {exc}", file=stderr)
+            return 2
+        _print_comparison(comparison, stdout=stdout)
+        return 0
+
     cfg = settings if settings is not None else load_settings()
 
     if args.command == "seed":

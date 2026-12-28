@@ -18,6 +18,7 @@ from text_to_sql.db import DatabaseExecutor, QueryErrorKind
 
 DEFAULT_BENCHMARK_PATH = Path(__file__).resolve().parent / "benchmarks" / "full.json"
 DEFAULT_OUTPUT_DIR = Path("runs")
+EVAL_REPORT_SCHEMA_VERSION = 1
 _FILENAME_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 EvalOutcome = Literal[
@@ -30,9 +31,11 @@ EvalOutcome = Literal[
     "false_refusal",
 ]
 ALL_EVAL_OUTCOMES: tuple[EvalOutcome, ...] = get_args(EvalOutcome)
+_VALID_OUTCOMES: frozenset[str] = frozenset(ALL_EVAL_OUTCOMES)
 
 Difficulty = Literal["easy", "medium", "hard"]
 _VALID_DIFFICULTIES: frozenset[str] = frozenset(get_args(Difficulty))
+_VALID_ERROR_KINDS: frozenset[str] = frozenset(get_args(QueryErrorKind))
 
 QuestionRunner = Callable[[str], AskResult]
 
@@ -305,6 +308,213 @@ def save_eval_report(report: EvalReport, output_dir: Path = DEFAULT_OUTPUT_DIR) 
             suffix += 1
 
 
+def _require_str(mapping: dict[str, Any], key: str, context: str) -> str:
+    val = mapping.get(key)
+    if not isinstance(val, str):
+        raise ValueError(f"{context}: field {key!r} must be a string.")
+    return val
+
+
+def _require_opt_str(mapping: dict[str, Any], key: str, context: str) -> str | None:
+    val = mapping.get(key)
+    if val is not None and not isinstance(val, str):
+        raise ValueError(f"{context}: field {key!r} must be a string or null.")
+    return val
+
+
+def _require_bool(mapping: dict[str, Any], key: str, context: str) -> bool:
+    val = mapping.get(key)
+    if not isinstance(val, bool):
+        raise ValueError(f"{context}: field {key!r} must be a boolean.")
+    return val
+
+
+def _require_int(mapping: dict[str, Any], key: str, context: str) -> int:
+    val = mapping.get(key)
+    if not isinstance(val, int) or isinstance(val, bool):
+        raise ValueError(f"{context}: field {key!r} must be an integer.")
+    return val
+
+
+def _require_opt_int(mapping: dict[str, Any], key: str, context: str) -> int | None:
+    val = mapping.get(key)
+    if val is not None and (not isinstance(val, int) or isinstance(val, bool)):
+        raise ValueError(f"{context}: field {key!r} must be an integer or null.")
+    return val
+
+
+def _require_number(mapping: dict[str, Any], key: str, context: str) -> float:
+    val = mapping.get(key)
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        raise ValueError(f"{context}: field {key!r} must be a number.")
+    return float(val)
+
+
+def _parse_outcome_counts(raw: Any, context: str) -> dict[EvalOutcome, int]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: 'outcome_counts' must be a JSON object.")
+    return {
+        outcome: _require_int(raw, outcome, f"{context}.outcome_counts")
+        for outcome in ALL_EVAL_OUTCOMES
+    }
+
+
+def _parse_tag_breakdown(raw: Any, context: str) -> dict[str, TagStats]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: 'tag_breakdown' must be a JSON object.")
+    parsed: dict[str, TagStats] = {}
+    for tag, item in raw.items():
+        if not isinstance(tag, str) or not isinstance(item, dict):
+            raise ValueError(f"{context}.tag_breakdown: invalid entry for {tag!r}.")
+        tag_ctx = f"{context}.tag_breakdown[{tag!r}]"
+        parsed[tag] = TagStats(
+            total=_require_int(item, "total", tag_ctx),
+            exact_match_count=_require_int(item, "exact_match_count", tag_ctx),
+            exact_match_rate=_require_number(item, "exact_match_rate", tag_ctx),
+            outcome_counts=_parse_outcome_counts(item.get("outcome_counts"), tag_ctx),
+        )
+    return parsed
+
+
+def load_eval_report(path: Path) -> EvalReport:
+    """Load and validate a persisted JSON evaluation report."""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Unable to read eval report {path}: {exc}") from exc
+
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in eval report {path}: {exc}") from exc
+
+    ctx = f"Eval report {path}"
+    if not isinstance(payload, dict):
+        raise ValueError(f"{ctx} must contain a JSON object.")
+
+    schema_version = _require_int(payload, "schema_version", ctx)
+    if schema_version != EVAL_REPORT_SCHEMA_VERSION:
+        raise ValueError(
+            f"{ctx}: unsupported schema_version {schema_version!r} "
+            f"(expected {EVAL_REPORT_SCHEMA_VERSION})."
+        )
+    timestamp_utc = _require_str(payload, "timestamp_utc", ctx)
+
+    raw_cfg = payload.get("config")
+    if not isinstance(raw_cfg, dict):
+        raise ValueError(f"{ctx}: 'config' must be a JSON object.")
+    cfg_ctx = f"{ctx}.config"
+    config = EvalConfig(
+        mode=_require_str(raw_cfg, "mode", cfg_ctx),
+        model=_require_str(raw_cfg, "model", cfg_ctx),
+        with_glossary=_require_bool(raw_cfg, "with_glossary", cfg_ctx),
+        seed_profile=_require_str(raw_cfg, "seed_profile", cfg_ctx),
+        git_revision=_require_str(raw_cfg, "git_revision", cfg_ctx),
+        benchmark_name=_require_str(raw_cfg, "benchmark_name", cfg_ctx),
+    )
+
+    raw_summary = payload.get("summary")
+    if not isinstance(raw_summary, dict):
+        raise ValueError(f"{ctx}: 'summary' must be a JSON object.")
+    sum_ctx = f"{ctx}.summary"
+    summary = EvalSummary(
+        total_questions=_require_int(raw_summary, "total_questions", sum_ctx),
+        exact_match_count=_require_int(raw_summary, "exact_match_count", sum_ctx),
+        exact_match_rate=_require_number(raw_summary, "exact_match_rate", sum_ctx),
+        outcome_counts=_parse_outcome_counts(raw_summary.get("outcome_counts"), sum_ctx),
+        tag_breakdown=_parse_tag_breakdown(raw_summary.get("tag_breakdown"), sum_ctx),
+        total_latency_ms=_require_number(raw_summary, "total_latency_ms", sum_ctx),
+        avg_latency_ms=_require_number(raw_summary, "avg_latency_ms", sum_ctx),
+        total_prompt_tokens=_require_opt_int(raw_summary, "total_prompt_tokens", sum_ctx),
+        total_completion_tokens=_require_opt_int(
+            raw_summary, "total_completion_tokens", sum_ctx
+        ),
+    )
+
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, list) or not raw_results:
+        raise ValueError(f"{ctx}: 'results' must be a non-empty list.")
+
+    results: list[QuestionEvalResult] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_results):
+        item_ctx = f"{ctx}.results[{idx}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{item_ctx} must be a JSON object.")
+        qid = _require_str(item, "id", item_ctx)
+        if not qid.strip():
+            raise ValueError(f"{item_ctx}: 'id' must not be empty.")
+        if qid in seen_ids:
+            raise ValueError(f"{ctx}: duplicate question id {qid!r} in results.")
+        seen_ids.add(qid)
+
+        outcome = _require_str(item, "outcome", item_ctx)
+        if outcome not in _VALID_OUTCOMES:
+            raise ValueError(f"{item_ctx}: invalid outcome {outcome!r}.")
+
+        difficulty = _require_str(item, "difficulty", item_ctx)
+        if difficulty not in _VALID_DIFFICULTIES:
+            raise ValueError(f"{item_ctx}: invalid difficulty {difficulty!r}.")
+
+        error_kind = _require_opt_str(item, "error_kind", item_ctx)
+        if error_kind is not None and error_kind not in _VALID_ERROR_KINDS:
+            raise ValueError(f"{item_ctx}: invalid error_kind {error_kind!r}.")
+
+        raw_tags = item.get("tags", [])
+        if not isinstance(raw_tags, list) or not all(isinstance(t, str) for t in raw_tags):
+            raise ValueError(f"{item_ctx}: 'tags' must be a list of strings.")
+
+        results.append(
+            QuestionEvalResult(
+                id=qid,
+                question=_require_str(item, "question", item_ctx),
+                difficulty=cast(Difficulty, difficulty),
+                tags=tuple(raw_tags),
+                ordered=_require_bool(item, "ordered", item_ctx),
+                unanswerable=_require_bool(item, "unanswerable", item_ctx),
+                outcome=cast(EvalOutcome, outcome),
+                predicted_sql=_require_opt_str(item, "predicted_sql", item_ctx),
+                oracle_sql=_require_opt_str(item, "oracle_sql", item_ctx),
+                refused=_require_bool(item, "refused", item_ctx),
+                refusal_reason=_require_opt_str(item, "refusal_reason", item_ctx),
+                error_kind=cast(QueryErrorKind | None, error_kind),
+                error_message=_require_opt_str(item, "error_message", item_ctx),
+                predicted_row_count=_require_opt_int(item, "predicted_row_count", item_ctx),
+                oracle_row_count=_require_opt_int(item, "oracle_row_count", item_ctx),
+                latency_ms=_require_number(item, "latency_ms", item_ctx),
+                prompt_tokens=_require_opt_int(item, "prompt_tokens", item_ctx),
+                completion_tokens=_require_opt_int(item, "completion_tokens", item_ctx),
+            )
+        )
+
+    if summary.total_questions != len(results):
+        raise ValueError(
+            f"{ctx}: summary.total_questions ({summary.total_questions}) "
+            f"does not match results length ({len(results)})."
+        )
+    actual_counts = _count_outcomes(results)
+    if summary.outcome_counts != actual_counts:
+        raise ValueError(
+            f"{ctx}: summary.outcome_counts does not match outcomes in results."
+        )
+    if summary.exact_match_count != actual_counts["exact_match"]:
+        raise ValueError(
+            f"{ctx}: summary.exact_match_count ({summary.exact_match_count}) "
+            f"does not match exact_match count in results ({actual_counts['exact_match']})."
+        )
+
+    return EvalReport(
+        schema_version=schema_version,
+        timestamp_utc=timestamp_utc,
+        config=config,
+        summary=summary,
+        results=tuple(results),
+        report_path=path,
+    )
+
+
 def _classify_outcome(
     question: BenchmarkQuestion,
     ask_result: AskResult,
@@ -487,7 +697,7 @@ def run_eval(
 
     timestamp_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     report = EvalReport(
-        schema_version=1,
+        schema_version=EVAL_REPORT_SCHEMA_VERSION,
         timestamp_utc=timestamp_utc,
         config=config,
         summary=summary,

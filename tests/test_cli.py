@@ -1,4 +1,4 @@
-"""Smoke and contract tests at Seam 4: CLI entrypoint (seed, ask, and eval)."""
+"""Smoke and contract tests at Seam 4: CLI entrypoint (seed, ask, eval, and compare)."""
 
 from __future__ import annotations
 
@@ -465,3 +465,163 @@ def test_cli_eval_supports_agent_mode_and_with_glossary_flag(
     assert payload["config"]["mode"] == "agent"
     assert payload["config"]["with_glossary"] is True
     assert payload["summary"]["exact_match_count"] == 2
+
+
+def test_cli_compare_displays_metrics_taxonomy_regressions_gains_and_warnings(
+    settings: Settings,
+    seeded_small: SeedReport,
+    tmp_path: Path,
+) -> None:
+    _ = seeded_small
+    bench_a = tmp_path / "bench_a.json"
+    bench_a.write_text(
+        json.dumps(
+            {
+                "name": "mini-compare",
+                "description": "Mini benchmark for CLI compare smoke test",
+                "questions": [
+                    {
+                        "id": "q1_reg",
+                        "question": "Combien de membres ?",
+                        "oracle_sql": "SELECT COUNT(*) FROM users WHERE role = 'member'",
+                        "difficulty": "easy",
+                        "tags": ["members_vs_admins"],
+                    },
+                    {
+                        "id": "q2_gain",
+                        "question": "Combien de paliers d'adhésion ?",
+                        "oracle_sql": "SELECT COUNT(*) FROM statuses",
+                        "difficulty": "easy",
+                        "tags": ["simple"],
+                    },
+                    {
+                        "id": "q3_change",
+                        "question": "Combien de projets ?",
+                        "oracle_sql": "SELECT COUNT(*) FROM projects",
+                        "difficulty": "easy",
+                        "tags": ["simple"],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dir_a = tmp_path / "run_a"
+    dir_b = tmp_path / "run_b"
+    out_a, err_a = io.StringIO(), io.StringIO()
+    code_a = run_cli(
+        [
+            "eval",
+            "--mode",
+            "baseline",
+            "--no-glossary",
+            "--benchmark",
+            str(bench_a),
+            "--seed-profile",
+            "small",
+            "--output-dir",
+            str(dir_a),
+        ],
+        settings=settings,
+        llm_factory=lambda _s, _m: ScriptedLLM(
+            [
+                "SELECT COUNT(*) FROM users WHERE role = 'member'",  # exact_match
+                "SELECT 999",  # wrong_result
+                "SELECT nonexistent_col FROM projects",  # syntax_or_runtime_error
+            ],
+            model="model-a",
+        ),
+        stdout=out_a,
+        stderr=err_a,
+    )
+    assert code_a == 0
+
+    out_b, err_b = io.StringIO(), io.StringIO()
+    code_b = run_cli(
+        [
+            "eval",
+            "--mode",
+            "agent",
+            "--with-glossary",
+            "--benchmark",
+            str(bench_a),
+            "--seed-profile",
+            "small",
+            "--output-dir",
+            str(dir_b),
+        ],
+        settings=settings,
+        llm_factory=lambda _s, _m: ScriptedLLM(
+            [
+                ScriptedTurn(text="SELECT 0"),  # regression: exact_match -> wrong_result
+                ScriptedTurn(text="SELECT COUNT(*) FROM statuses"),  # gain -> exact_match
+                ScriptedTurn(text="SELECT id FROM projects WHERE id = -1"),  # syntax -> empty_result
+            ],
+            model="model-b",
+        ),
+        stdout=out_b,
+        stderr=err_b,
+    )
+    assert code_b == 0
+
+    report_a = next(dir_a.glob("*.json"))
+    report_b = next(dir_b.glob("*.json"))
+
+    # compare works offline without GEMINI_API_KEY
+    offline_settings = Settings(
+        db=settings.db,
+        gemini_api_key=None,
+        gemini_model=settings.gemini_model,
+    )
+    cmp_out, cmp_err = io.StringIO(), io.StringIO()
+    cmp_code = run_cli(
+        ["compare", str(report_a), str(report_b)],
+        settings=offline_settings,
+        stdout=cmp_out,
+        stderr=cmp_err,
+    )
+
+    assert cmp_code == 0
+    assert cmp_err.getvalue() == ""
+    text = cmp_out.getvalue()
+    assert "mode=baseline" in text
+    assert "mode=agent" in text
+    assert "glossary=False" in text
+    assert "glossary=True" in text
+    assert "Exact Match" in text
+    assert "q1_reg" in text
+    assert "q2_gain" in text
+    assert "q3_change" in text
+    assert "Regressions (1)" in text
+    assert "Gains (1)" in text
+    assert "Changements de categorie d'erreur (1)" in text
+
+    # Incompatible runs (different seed_profile) must surface an explicit warning
+    mismatched_b = tmp_path / "mismatched_b.json"
+    b_payload = json.loads(report_b.read_text(encoding="utf-8"))
+    b_payload["config"]["seed_profile"] = "large"
+    mismatched_b.write_text(json.dumps(b_payload), encoding="utf-8")
+
+    warn_out, warn_err = io.StringIO(), io.StringIO()
+    warn_code = run_cli(
+        ["compare", str(report_a), str(mismatched_b)],
+        settings=offline_settings,
+        stdout=warn_out,
+        stderr=warn_err,
+    )
+    assert warn_code == 0
+    assert warn_err.getvalue() == ""
+    assert "Avertissements:" in warn_out.getvalue()
+    assert "large" in warn_out.getvalue()
+
+    # Missing report file exits cleanly with code 2
+    bad_out, bad_err = io.StringIO(), io.StringIO()
+    bad_code = run_cli(
+        ["compare", str(report_a), str(tmp_path / "does_not_exist.json")],
+        settings=offline_settings,
+        stdout=bad_out,
+        stderr=bad_err,
+    )
+    assert bad_code == 2
+    assert "does_not_exist.json" in bad_err.getvalue()
