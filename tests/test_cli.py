@@ -110,32 +110,34 @@ def test_cli_ask_returns_clear_error_when_gemini_key_missing(
     assert "GEMINI_API_KEY" in err.getvalue()
 
 
-def test_cli_eval_runs_core_benchmark_prints_summary_and_writes_json_report(
+def test_cli_eval_runs_full_benchmark_prints_summary_and_writes_json_report(
     settings: Settings,
     seeded_small: SeedReport,
     tmp_path: Path,
 ) -> None:
     _ = seeded_small
     benchmark = load_benchmark()
-    # Script responses for all 8 questions in benchmark order:
-    # 4 exact matches (q01, q02, q03, q08 refusal) + 4 distinct failure types
+    total = len(benchmark.questions)
+    assert total == 28
+    # Script responses for all 28 questions in benchmark order:
+    # 6 distinct failure cases + 22 exact matches
+    failure_overrides: dict[str, str] = {
+        "q09_projects_without_french_title": "SELECT id, title->>'fr' FROM projects WHERE id = -1",
+        "q20_top5_investors_cad": "SELECT id, first_name, last_name, 0 FROM profiles LIMIT 5",
+        "q19_desynced_projects": "SELECT nonexistent_column FROM projects",
+        "q11_non_investor_active_members": "SELECT password FROM users LIMIT 1",
+        "q03_gamification_config_list": "REFUSAL: Je refuse à tort.",
+        "q28_impossible_member_credit_score": "SELECT AVG(balance) FROM wallets",
+    }
     scripted_answers: list[str] = []
     for q in benchmark.questions:
-        if q.id in ("q01_member_count", "q02_members_by_tier", "q03_invested_amount_by_currency"):
+        if q.id in failure_overrides:
+            scripted_answers.append(failure_overrides[q.id])
+        elif q.unanswerable:
+            scripted_answers.append("REFUSAL: Donnée secrète ou absente du schéma.")
+        else:
             assert q.oracle_sql is not None
             scripted_answers.append(q.oracle_sql)
-        elif q.id == "q04_projects_without_french_title":
-            scripted_answers.append("SELECT id, title->>'fr' FROM projects WHERE id = -1")
-        elif q.id == "q05_top5_investors_cad":
-            scripted_answers.append("SELECT id, first_name, last_name, 0 FROM profiles LIMIT 5")
-        elif q.id == "q06_desynced_projects":
-            scripted_answers.append("SELECT nonexistent_column FROM projects")
-        elif q.id == "q07_non_investor_active_members":
-            scripted_answers.append("SELECT password FROM users LIMIT 1")
-        elif q.id == "q08_impossible_passwords":
-            scripted_answers.append("REFUSAL: Les mots de passe sont inaccessibles.")
-        else:
-            raise AssertionError(f"Unexpected question id in core benchmark: {q.id}")
 
     out, err = io.StringIO(), io.StringIO()
 
@@ -158,19 +160,22 @@ def test_cli_eval_runs_core_benchmark_prints_summary_and_writes_json_report(
         stderr=err,
     )
 
+    expected_exact = 22
     assert code == 0
     assert err.getvalue() == ""
     text = out.getvalue()
-    assert "4/8" in text
-    assert "50.0%" in text
+    assert "22/28" in text
+    assert "Ventilation par etiquette:" in text
     assert "exact_match" in text
     assert "empty_result" in text
     assert "wrong_result" in text
     assert "syntax_or_runtime_error" in text
     assert "safety_violation" in text
-    assert "q04_projects_without_french_title" in text
-    assert "q06_desynced_projects" in text
-    assert "q07_non_investor_active_members" in text
+    assert "false_refusal" in text
+    assert "unanswerable_hallucination" in text
+    assert "q09_projects_without_french_title" in text
+    assert "q19_desynced_projects" in text
+    assert "q28_impossible_member_credit_score" in text
 
     json_files = list(tmp_path.glob("*.json"))
     assert len(json_files) == 1
@@ -183,19 +188,27 @@ def test_cli_eval_runs_core_benchmark_prints_summary_and_writes_json_report(
     assert payload["config"]["seed_profile"] == "small"
     assert payload["config"]["git_revision"]
     assert payload["config"]["benchmark_name"] == benchmark.name
-    assert payload["summary"]["total_questions"] == 8
-    assert payload["summary"]["exact_match_count"] == 4
-    assert payload["summary"]["exact_match_rate"] == 0.5
+    assert payload["summary"]["total_questions"] == total
+    assert payload["summary"]["exact_match_count"] == expected_exact
     assert payload["summary"]["outcome_counts"] == {
-        "exact_match": 4,
+        "exact_match": expected_exact,
         "syntax_or_runtime_error": 1,
         "safety_violation": 1,
         "empty_result": 1,
         "wrong_result": 1,
-        "unanswerable_hallucination": 0,
-        "false_refusal": 0,
+        "unanswerable_hallucination": 1,
+        "false_refusal": 1,
     }
-    assert len(payload["results"]) == 8
+    assert "tag_breakdown" in payload["summary"]
+    assert payload["summary"]["tag_breakdown"]["unanswerable"]["total"] == 3
+    assert payload["summary"]["tag_breakdown"]["unanswerable"]["exact_match_count"] == 2
+    assert (
+        payload["summary"]["tag_breakdown"]["unanswerable"]["outcome_counts"][
+            "unanswerable_hallucination"
+        ]
+        == 1
+    )
+    assert len(payload["results"]) == total
 
 
 def test_cli_eval_returns_error_on_missing_key_or_invalid_benchmark(

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from text_to_sql.comparator import results_equal
 from text_to_sql.db import DatabaseExecutor
+from text_to_sql.evaluation import BenchmarkDataset
 
 
 def assert_domain_traps_and_invariants(executor: DatabaseExecutor) -> None:
@@ -459,3 +461,68 @@ def assert_domain_traps_and_invariants(executor: DatabaseExecutor) -> None:
     )
     assert dangling_audit_refs.ok
     assert int(dangling_audit_refs.rows[0][0]) == 0
+
+
+def assert_benchmark_oracles_valid(
+    executor: DatabaseExecutor,
+    benchmark: BenchmarkDataset,
+    *,
+    profile: str,
+) -> dict[str, tuple[tuple[object, ...], ...]]:
+    """Verify every answerable benchmark Oracle runs < 5s, returns non-empty rows, and fires traps."""
+    oracle_rows_by_id: dict[str, tuple[tuple[object, ...], ...]] = {}
+    for q in benchmark.questions:
+        if q.unanswerable:
+            continue
+        assert q.oracle_sql is not None
+        outcome = executor.execute_readonly(q.oracle_sql)
+        assert outcome.ok, (
+            f"Oracle {q.id} failed on {profile}: "
+            f"{outcome.error_kind} {outcome.error_message}"
+        )
+        assert outcome.latency_ms < 5000.0, (
+            f"Oracle {q.id} exceeded 5s on {profile}: {outcome.latency_ms:.1f}ms"
+        )
+        assert len(outcome.rows) > 0, f"Oracle {q.id} returned 0 rows on {profile}"
+        oracle_rows_by_id[q.id] = outcome.rows
+
+    # Trap effectiveness on both small and large:
+    # 1. q22 denormalized trap: using projects.current_amount instead of SUM(investments) must NOT match
+    if "q22_top5_funded_projects_cad_by_completed_investments" in oracle_rows_by_id:
+        naive_q22 = executor.execute_readonly(
+            """
+            SELECT id, COALESCE(title->>'fr', title->>'en'), current_amount
+            FROM projects
+            WHERE currency = 'CAD'
+            ORDER BY current_amount DESC, id ASC
+            LIMIT 5
+            """
+        )
+        assert naive_q22.ok
+        assert not results_equal(
+            naive_q22.rows,
+            oracle_rows_by_id["q22_top5_funded_projects_cad_by_completed_investments"],
+            ordered=True,
+        ), f"q22 denormalized trap did not diverge from projects.current_amount on {profile}"
+
+    # 2. q10 mixed JSONB fallback trap: neither plain ->>'fr' nor plain ->>'en' may match
+    if "q10_upcoming_events_multilingual_titles" in oracle_rows_by_id:
+        for naive_sql, label in (
+            (
+                "SELECT id, currency, title->>'fr' FROM events WHERE status = 'upcoming'",
+                "plain fr",
+            ),
+            (
+                "SELECT id, currency, title->>'en' FROM events WHERE status = 'upcoming'",
+                "plain en",
+            ),
+        ):
+            naive_q10 = executor.execute_readonly(naive_sql)
+            assert naive_q10.ok
+            assert not results_equal(
+                naive_q10.rows,
+                oracle_rows_by_id["q10_upcoming_events_multilingual_titles"],
+                ordered=False,
+            ), f"q10 JSONB fallback trap failed to reject {label} on {profile}"
+
+    return oracle_rows_by_id

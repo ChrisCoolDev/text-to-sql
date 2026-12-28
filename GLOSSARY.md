@@ -37,7 +37,7 @@ Mouvement d'argent réel (dépôt ou retrait) dans une devise donnée (`transact
 _Avoid_: « transaction » sans qualification quand le contexte inclut aussi les **Tokens**, ou confusion avec une **Demande de retrait**.
 
 **Demande de retrait**:
-Requête émise par un utilisateur pour retirer des fonds (`payout_requests`), soumise à validation administrative (`pending`, `approved`, `paid`, `rejected`).
+Requête émise par un utilisateur pour retirer des fonds (`payout_requests`), soumise à validation administrative (`pending`, `approved`, `paid`, `rejected`). La table `payout_requests` ne porte pas de colonne `currency` : la devise associée est celle du **Portefeuille** de l'utilisateur (`wallets.currency`).
 _Avoid_: la confondre avec une **Transaction fiat** déjà réglée.
 
 **Abonnement**:
@@ -57,7 +57,7 @@ Webinaire ou rencontre organisée sur la plateforme, payable en argent et/ou en 
 _Avoid_: confondre avec un événement technique du journal d'audit.
 
 **Règle multi-devise**:
-Contrainte métier interdisant d'additionner des montants exprimés dans des devises différentes (`CAD`, `USD`, `EUR`). Toute agrégation sans devise spécifiée dans la question doit regrouper par devise.
+Contrainte métier interdisant d'additionner des montants exprimés dans des devises différentes (`CAD`, `USD`, `EUR`). Toute agrégation monétaire sans devise spécifiée dans la question doit regrouper par devise, en plaçant la colonne devise juste avant les comptages et montants agrégés.
 _Avoid_: sommer des montants bruts sans la colonne de devise.
 
 **Libellé multilingue**:

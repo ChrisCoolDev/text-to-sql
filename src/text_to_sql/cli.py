@@ -13,6 +13,7 @@ from text_to_sql.config import Settings, load_settings
 from text_to_sql.db import DatabaseExecutor
 from text_to_sql.evaluation import (
     ALL_EVAL_OUTCOMES,
+    DEFAULT_BENCHMARK_PATH,
     DEFAULT_OUTPUT_DIR,
     EvalReport,
     OracleExecutionError,
@@ -136,6 +137,22 @@ def _print_eval_report(report: EvalReport, *, stdout: TextIO) -> None:
     print("\nTaxonomie d'erreurs:", file=stdout)
     print(_format_table(("categorie", "count", "pct"), taxonomy_rows), file=stdout)
 
+    if summary.tag_breakdown:
+        tag_rows = tuple(
+            (
+                tag,
+                stats.exact_match_count,
+                stats.total,
+                f"{stats.exact_match_rate * 100.0:.1f}%",
+            )
+            for tag, stats in summary.tag_breakdown.items()
+        )
+        print("\nVentilation par etiquette:", file=stdout)
+        print(
+            _format_table(("etiquette", "exact_match", "total", "pct"), tag_rows),
+            file=stdout,
+        )
+
     failures = [res for res in report.results if res.outcome != "exact_match"]
     if failures:
         print("\nDetail des echecs:", file=stdout)
@@ -205,7 +222,7 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--benchmark",
         default=None,
-        help="Chemin vers un fichier JSON de benchmark (par défaut : jeu initial cœur)",
+        help=f"Chemin vers un fichier JSON de benchmark (par défaut : {DEFAULT_BENCHMARK_PATH.name})",
     )
     eval_parser.add_argument(
         "--seed-profile",

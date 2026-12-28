@@ -16,7 +16,7 @@ from text_to_sql.ask import AskResult
 from text_to_sql.comparator import results_equal
 from text_to_sql.db import DatabaseExecutor, QueryErrorKind
 
-DEFAULT_BENCHMARK_PATH = Path(__file__).resolve().parent / "benchmarks" / "core.json"
+DEFAULT_BENCHMARK_PATH = Path(__file__).resolve().parent / "benchmarks" / "full.json"
 DEFAULT_OUTPUT_DIR = Path("runs")
 _FILENAME_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
@@ -219,11 +219,28 @@ class EvalConfig:
 
 
 @dataclass(frozen=True)
+class TagStats:
+    total: int
+    exact_match_count: int
+    exact_match_rate: float
+    outcome_counts: dict[EvalOutcome, int]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total": self.total,
+            "exact_match_count": self.exact_match_count,
+            "exact_match_rate": self.exact_match_rate,
+            "outcome_counts": dict(self.outcome_counts),
+        }
+
+
+@dataclass(frozen=True)
 class EvalSummary:
     total_questions: int
     exact_match_count: int
     exact_match_rate: float
     outcome_counts: dict[EvalOutcome, int]
+    tag_breakdown: dict[str, TagStats]
     total_latency_ms: float
     avg_latency_ms: float
     total_prompt_tokens: int | None
@@ -235,6 +252,9 @@ class EvalSummary:
             "exact_match_count": self.exact_match_count,
             "exact_match_rate": self.exact_match_rate,
             "outcome_counts": dict(self.outcome_counts),
+            "tag_breakdown": {
+                tag: stats.to_dict() for tag, stats in self.tag_breakdown.items()
+            },
             "total_latency_ms": self.total_latency_ms,
             "avg_latency_ms": self.avg_latency_ms,
             "total_prompt_tokens": self.total_prompt_tokens,
@@ -339,6 +359,36 @@ def _sum_optional_ints(values: Sequence[int | None]) -> int | None:
     return sum(present) if present else None
 
 
+def _count_outcomes(results: Sequence[QuestionEvalResult]) -> dict[EvalOutcome, int]:
+    counts: dict[EvalOutcome, int] = {outcome: 0 for outcome in ALL_EVAL_OUTCOMES}
+    for res in results:
+        counts[res.outcome] += 1
+    return counts
+
+
+def _compute_tag_breakdown(
+    results: Sequence[QuestionEvalResult],
+) -> dict[str, TagStats]:
+    grouped: dict[str, list[QuestionEvalResult]] = {}
+    for res in results:
+        for tag in set(res.tags):
+            grouped.setdefault(tag, []).append(res)
+
+    breakdown: dict[str, TagStats] = {}
+    for tag in sorted(grouped):
+        tag_results = grouped[tag]
+        tag_counts = _count_outcomes(tag_results)
+        total = len(tag_results)
+        exact = tag_counts["exact_match"]
+        breakdown[tag] = TagStats(
+            total=total,
+            exact_match_count=exact,
+            exact_match_rate=exact / total,
+            outcome_counts=tag_counts,
+        )
+    return breakdown
+
+
 def run_eval(
     questions: Sequence[BenchmarkQuestion],
     *,
@@ -348,7 +398,7 @@ def run_eval(
     model: str | None = None,
     with_glossary: bool = False,
     seed_profile: str = "small",
-    benchmark_name: str = "core-v1",
+    benchmark_name: str = "custom",
     git_revision: str | None = None,
     output_dir: Path | None = None,
 ) -> EvalReport:
@@ -407,9 +457,7 @@ def run_eval(
             )
         )
 
-    outcome_counts: dict[EvalOutcome, int] = {k: 0 for k in ALL_EVAL_OUTCOMES}
-    for res in results:
-        outcome_counts[res.outcome] += 1
+    outcome_counts = _count_outcomes(results)
 
     total = len(results)
     exact_count = outcome_counts["exact_match"]
@@ -419,6 +467,7 @@ def run_eval(
         exact_match_count=exact_count,
         exact_match_rate=exact_count / total,
         outcome_counts=outcome_counts,
+        tag_breakdown=_compute_tag_breakdown(results),
         total_latency_ms=total_latency,
         avg_latency_ms=total_latency / total,
         total_prompt_tokens=_sum_optional_ints([res.prompt_tokens for res in results]),

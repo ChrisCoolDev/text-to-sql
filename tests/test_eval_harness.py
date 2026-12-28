@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
+from tests.domain_assertions import assert_benchmark_oracles_valid
+from tests.expected_schema import AUTHORIZED_17_TABLES
 from text_to_sql.ask import AskResult, TraceStep
 from text_to_sql.db import DatabaseExecutor
 from text_to_sql.evaluation import (
@@ -454,68 +457,115 @@ def test_run_eval_raises_on_broken_oracle(executor: DatabaseExecutor) -> None:
         run_eval(broken, executor=executor, runner=runner)
 
 
-def test_core_benchmark_structure_and_all_oracles_valid_on_small(
+def test_full_benchmark_structure_and_all_oracles_valid_on_small(
     executor: DatabaseExecutor,
 ) -> None:
     benchmark = load_benchmark()
 
-    assert 6 <= len(benchmark.questions) <= 8
+    assert 25 <= len(benchmark.questions) <= 30
     ids = [q.id for q in benchmark.questions]
     assert len(ids) == len(set(ids))
+    assert all(len(q.tags) >= 1 for q in benchmark.questions)
+
+    difficulties = {q.difficulty for q in benchmark.questions}
+    assert difficulties == {"easy", "medium", "hard"}
 
     unanswerable = [q for q in benchmark.questions if q.unanswerable]
     answerable = [q for q in benchmark.questions if not q.unanswerable]
     ordered = [q for q in answerable if q.ordered]
     all_tags = {tag for q in benchmark.questions for tag in q.tags}
 
-    assert len(unanswerable) >= 1
-    assert len(ordered) >= 1
-    assert {"simple", "join", "multi_currency", "jsonb_fallback", "unanswerable"}.issubset(
-        all_tags
+    assert len(unanswerable) == 3
+    unanswerable_tags = {tag for q in unanswerable for tag in q.tags}
+    assert {"unanswerable", "secret", "absent_data"}.issubset(unanswerable_tags)
+    assert len(ordered) >= 2
+
+    required_tags = {
+        "simple",
+        "multi_join",
+        "completed_investments",
+        "denormalized_trap",
+        "multi_currency",
+        "jsonb_fallback",
+        "membership_tier",
+        "subscriptions",
+        "wallet_fiat_vs_tokens",
+        "fiat_vs_payouts",
+        "kyc",
+        "events",
+        "members_vs_admins",
+        "ordered",
+        "unanswerable",
+    }
+    assert required_tags.issubset(all_tags), (
+        f"Missing required benchmark tags: {sorted(required_tags - all_tags)}"
     )
 
-    oracle_rows_by_id: dict[str, tuple[tuple[object, ...], ...]] = {}
-    for q in answerable:
-        assert q.oracle_sql is not None
-        outcome = executor.execute_readonly(q.oracle_sql)
-        assert outcome.ok, f"Oracle {q.id} failed: {outcome.error_kind} {outcome.error_message}"
-        assert len(outcome.rows) > 0, f"Oracle {q.id} returned 0 rows on small seed"
-        oracle_rows_by_id[q.id] = outcome.rows
+    # Every one of the 17 authorized tables must appear in a FROM or JOIN clause
+    combined_oracle_sql = "\n".join(q.oracle_sql or "" for q in answerable)
+    missing_tables = [
+        table
+        for table in sorted(AUTHORIZED_17_TABLES)
+        if re.search(rf"\b(?:FROM|JOIN)\s+{table}\b", combined_oracle_sql, re.IGNORECASE)
+        is None
+    ]
+    assert missing_tables == [], f"Authorized tables not covered by any oracle: {missing_tables}"
 
-    # Spot-check domain truths from small seed against independent expectations
+    # The 18th table (two_factor_auths, secret) must be covered by an impossible question
+    assert any(
+        "two_factor_auths" in q.notes or "2FA" in q.question for q in unanswerable
+    )
+
+    oracle_rows_by_id = assert_benchmark_oracles_valid(
+        executor, benchmark, profile="small"
+    )
+
+    # Spot-check independent domain truths from small seed
     assert oracle_rows_by_id["q01_member_count"] == ((55,),)
 
     tier_rows = dict(oracle_rows_by_id["q02_members_by_tier"])
     assert sum(int(v) for v in tier_rows.values()) == 55  # type: ignore[arg-type]
     assert "Bronze" in tier_rows
 
-    currency_rows = dict(oracle_rows_by_id["q03_invested_amount_by_currency"])
+    assert len(oracle_rows_by_id["q03_gamification_config_list"]) == 5
+
+    currency_rows = dict(oracle_rows_by_id["q08_invested_amount_by_currency"])
     assert set(currency_rows.keys()) == {"CAD", "EUR", "USD"}
     assert all(isinstance(v, Decimal) and v > 0 for v in currency_rows.values())
 
-    fallback_rows = {int(r[0]): r[1] for r in oracle_rows_by_id["q04_projects_without_french_title"]}  # type: ignore[arg-type]
+    fallback_rows = {
+        int(r[0]): r[1] for r in oracle_rows_by_id["q09_projects_without_french_title"]  # type: ignore[arg-type]
+    }
     assert set(fallback_rows.keys()) == {22, 23, 24}
     assert fallback_rows[22] == "Global Venture #22 (real_estate)"
 
-    top5_rows = oracle_rows_by_id["q05_top5_investors_cad"]
-    assert len(top5_rows) == 5
-    totals = [r[3] for r in top5_rows]
-    assert totals == sorted(totals, reverse=True)
+    upcoming_events = {
+        int(r[0]): r[2] for r in oracle_rows_by_id["q10_upcoming_events_multilingual_titles"]  # type: ignore[arg-type]
+    }
+    assert upcoming_events[12] == "North America Investor Summit #12"
+    assert upcoming_events[6] == "Webinaire Crowd-Investing #6"
 
-    desync_rows = oracle_rows_by_id["q06_desynced_projects"]
+    desync_rows = oracle_rows_by_id["q19_desynced_projects"]
     assert {int(r[0]) for r in desync_rows} == {1, 2, 3, 4}  # type: ignore[arg-type]
     for row in desync_rows:
         assert row[3] - row[4] == Decimal("1500.00")  # type: ignore[operator]
 
-    non_inv_rows = oracle_rows_by_id["q07_non_investor_active_members"]
-    assert len(non_inv_rows) == 1
-    assert isinstance(non_inv_rows[0][0], int)
-    assert non_inv_rows[0][0] > 0
+    top5_cad = oracle_rows_by_id["q20_top5_investors_cad"]
+    assert len(top5_cad) == 5
+    cad_totals = [r[3] for r in top5_cad]
+    assert cad_totals == sorted(cad_totals, reverse=True)
+
+    top5_cad_projects = oracle_rows_by_id[
+        "q22_top5_funded_projects_cad_by_completed_investments"
+    ]
+    assert len(top5_cad_projects) == 5
+    cad_project_totals = [r[2] for r in top5_cad_projects]
+    assert cad_project_totals == sorted(cad_project_totals, reverse=True)
 
     # End-to-end perfect run through run_eval using each oracle / refusal as the predicted response
     perfect_map: dict[str, tuple[str | None, str | None]] = {
         q.question: (
-            (None, "Question impossible : colonne secrète interdite.")
+            (None, "Question impossible : donnée absente ou secrète interdite.")
             if q.unanswerable
             else (q.oracle_sql, None)
         )
@@ -529,6 +579,10 @@ def test_core_benchmark_structure_and_all_oracles_valid_on_small(
     )
     assert report.summary.exact_match_count == len(benchmark.questions)
     assert report.summary.exact_match_rate == 1.0
+    assert required_tags.issubset(set(report.summary.tag_breakdown.keys()))
+    assert all(
+        stats.exact_match_rate == 1.0 for stats in report.summary.tag_breakdown.values()
+    )
 
 
 def test_run_eval_persists_timestamped_json_report_without_collisions(
@@ -609,6 +663,39 @@ def test_run_eval_persists_timestamped_json_report_without_collisions(
     assert raw["summary"]["outcome_counts"]["wrong_result"] == 1
     assert raw["summary"]["total_prompt_tokens"] == 200
     assert raw["summary"]["total_completion_tokens"] == 50
+    assert raw["summary"]["tag_breakdown"] == {
+        "members": {
+            "total": 1,
+            "exact_match_count": 1,
+            "exact_match_rate": 1.0,
+            "outcome_counts": {
+                "exact_match": 1,
+                "syntax_or_runtime_error": 0,
+                "safety_violation": 0,
+                "empty_result": 0,
+                "wrong_result": 0,
+                "unanswerable_hallucination": 0,
+                "false_refusal": 0,
+            },
+        },
+        "simple": {
+            "total": 2,
+            "exact_match_count": 1,
+            "exact_match_rate": 0.5,
+            "outcome_counts": {
+                "exact_match": 1,
+                "syntax_or_runtime_error": 0,
+                "safety_violation": 0,
+                "empty_result": 0,
+                "wrong_result": 1,
+                "unanswerable_hallucination": 0,
+                "false_refusal": 0,
+            },
+        },
+    }
+    assert sorted(report1.summary.tag_breakdown.keys()) == ["members", "simple"]
+    assert report1.summary.tag_breakdown["simple"].exact_match_count == 1
+    assert report1.summary.tag_breakdown["simple"].total == 2
     assert [entry["id"] for entry in raw["results"]] == ["q_ok", "q_fail"]
     assert [entry["outcome"] for entry in raw["results"]] == ["exact_match", "wrong_result"]
     assert raw["results"][0]["predicted_row_count"] == 1
