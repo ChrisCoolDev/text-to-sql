@@ -21,29 +21,29 @@ from text_to_sql.evaluation import (
     load_benchmark,
     run_eval,
 )
-from text_to_sql.llm import GeminiClient, LLMClient, LLMError
+from text_to_sql.llm import (
+    SUPPORTED_PROVIDERS,
+    LLMClient,
+    LLMError,
+    LLMProvider,
+    create_llm_client,
+)
 from text_to_sql.seed import SEED_PROFILES, SeedProfile, seed_database
 
-LLMFactory = Callable[[Settings, str | None], LLMClient]
-
-
-def _default_llm_factory(settings: Settings, model_override: str | None) -> LLMClient:
-    return GeminiClient(
-        api_key=settings.gemini_api_key,
-        model=model_override or settings.gemini_model,
-    )
+LLMFactory = Callable[[Settings, LLMProvider, str | None], LLMClient]
 
 
 def _init_llm_and_executor(
     cfg: Settings,
+    provider: LLMProvider,
     model_override: str | None,
     llm_factory: LLMFactory | None,
     *,
     stderr: TextIO,
 ) -> tuple[LLMClient, DatabaseExecutor] | None:
-    factory = llm_factory if llm_factory is not None else _default_llm_factory
+    factory = llm_factory if llm_factory is not None else create_llm_client
     try:
-        llm = factory(cfg, model_override)
+        llm = factory(cfg, provider, model_override)
     except ValueError as exc:
         print(f"Erreur de configuration : {exc}", file=stderr)
         return None
@@ -303,6 +303,20 @@ def _print_comparison(comp: RunComparison, *, stdout: TextIO) -> None:
     )
 
 
+def _add_llm_flags(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--provider",
+        choices=SUPPORTED_PROVIDERS,
+        default="gemini",
+        help="Fournisseur LLM à utiliser (gemini par défaut, ou ollama en local)",
+    )
+    subparser.add_argument(
+        "--model",
+        default=None,
+        help="Identifiant du modèle LLM (par défaut GEMINI_MODEL ou OLLAMA_MODEL selon --provider)",
+    )
+
+
 def _add_glossary_flags(subparser: argparse.ArgumentParser) -> None:
     group = subparser.add_mutually_exclusive_group()
     group.add_argument(
@@ -349,11 +363,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="baseline",
         help="Mode d'exécution",
     )
-    ask_parser.add_argument(
-        "--model",
-        default=None,
-        help="Identifiant du modèle LLM (par défaut GEMINI_MODEL)",
-    )
+    _add_llm_flags(ask_parser)
     _add_glossary_flags(ask_parser)
 
     eval_parser = subparsers.add_parser(
@@ -366,11 +376,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="baseline",
         help="Mode d'exécution à évaluer",
     )
-    eval_parser.add_argument(
-        "--model",
-        default=None,
-        help="Identifiant du modèle LLM (par défaut GEMINI_MODEL)",
-    )
+    _add_llm_flags(eval_parser)
     _add_glossary_flags(eval_parser)
     eval_parser.add_argument(
         "--benchmark",
@@ -418,7 +424,14 @@ def run_cli(
         _print_comparison(comparison, stdout=stdout)
         return 0
 
-    cfg = settings if settings is not None else load_settings()
+    if settings is not None:
+        cfg = settings
+    else:
+        try:
+            cfg = load_settings()
+        except ValueError as exc:
+            print(f"Erreur de configuration : {exc}", file=stderr)
+            return 2
 
     if args.command == "seed":
         profile: SeedProfile = args.profile
@@ -433,7 +446,10 @@ def run_cli(
         return 0
 
     if args.command == "ask":
-        initialized = _init_llm_and_executor(cfg, args.model, llm_factory, stderr=stderr)
+        ask_provider: LLMProvider = args.provider
+        initialized = _init_llm_and_executor(
+            cfg, ask_provider, args.model, llm_factory, stderr=stderr
+        )
         if initialized is None:
             return 2
         llm, executor = initialized
@@ -465,7 +481,10 @@ def run_cli(
             print(f"Erreur de benchmark : {exc}", file=stderr)
             return 2
 
-        initialized = _init_llm_and_executor(cfg, args.model, llm_factory, stderr=stderr)
+        eval_provider: LLMProvider = args.provider
+        initialized = _init_llm_and_executor(
+            cfg, eval_provider, args.model, llm_factory, stderr=stderr
+        )
         if initialized is None:
             return 2
         llm, executor = initialized

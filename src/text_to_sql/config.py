@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
 
 DEFAULT_STATEMENT_TIMEOUT_MS = 5000
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
+DEFAULT_OLLAMA_TIMEOUT_S = 120.0
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,9 @@ class Settings:
     db: DatabaseConfig
     gemini_api_key: str | None
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    ollama_base_url: str = DEFAULT_OLLAMA_BASE_URL
+    ollama_model: str = DEFAULT_OLLAMA_MODEL
+    ollama_timeout_s: float = DEFAULT_OLLAMA_TIMEOUT_S
 
 
 def _env_or_default(key: str, default: str) -> str:
@@ -40,8 +47,8 @@ def _build_dsn(user: str, password: str, host: str, port: str, db: str) -> str:
     )
 
 
-def load_settings() -> Settings:
-    load_dotenv(override=False)
+def load_settings(dotenv_path: Path | None = None) -> Settings:
+    load_dotenv(dotenv_path=dotenv_path, override=False)
 
     host = _env_or_default("POSTGRES_HOST", "127.0.0.1")
     port = _env_or_default("POSTGRES_PORT", "5433")
@@ -68,6 +75,11 @@ def load_settings() -> Settings:
     )
     api_key = os.environ.get("GEMINI_API_KEY") or None
     model = _env_or_default("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    ollama_base_url = _env_or_default("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL)
+    ollama_model = _env_or_default("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+    ollama_timeout_s = float(
+        _env_or_default("OLLAMA_TIMEOUT_S", str(DEFAULT_OLLAMA_TIMEOUT_S))
+    )
 
     return Settings(
         db=DatabaseConfig(
@@ -79,4 +91,7 @@ def load_settings() -> Settings:
         ),
         gemini_api_key=api_key,
         gemini_model=model,
+        ollama_base_url=ollama_base_url,
+        ollama_model=ollama_model,
+        ollama_timeout_s=ollama_timeout_s,
     )

@@ -161,7 +161,7 @@ def test_full_benchmark_oracles_and_cli_eval_succeed_under_5s_on_large(
             str(tmp_path),
         ],
         settings=settings,
-        llm_factory=lambda _s, _m: ScriptedLLM(ok_answers, model="scripted-large"),
+        llm_factory=lambda _s, _p, _m: ScriptedLLM(ok_answers, model="scripted-large"),
         stdout=eval_out,
         stderr=eval_err,
     )

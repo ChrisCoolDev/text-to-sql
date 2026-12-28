@@ -1,18 +1,32 @@
-"""LLM provider interface and Google Gemini adapter."""
+"""LLM provider interface and adapters (Google Gemini and local Ollama)."""
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast, get_args
 
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
-from text_to_sql.config import DEFAULT_GEMINI_MODEL
+from text_to_sql.config import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_TIMEOUT_S,
+    Settings,
+)
+
+LLMProvider = Literal["gemini", "ollama"]
+SUPPORTED_PROVIDERS: tuple[LLMProvider, ...] = get_args(LLMProvider)
 
 _TRANSPORT_EXCEPTIONS: list[type[Exception]] = [OSError, TimeoutError]
 try:
@@ -215,6 +229,9 @@ class GeminiClient:
         base_delay_s: float = 1.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
+        cleaned_model = model.strip()
+        if not cleaned_model:
+            raise ValueError("Gemini model must not be empty.")
         if sdk_client is None:
             if not api_key:
                 raise ValueError(
@@ -224,7 +241,7 @@ class GeminiClient:
         else:
             client = sdk_client
         self._client = client
-        self._model = model
+        self._model = cleaned_model
         self._max_retries = max_retries
         self._base_delay_s = base_delay_s
         self._sleep = sleep_fn
@@ -299,3 +316,303 @@ class GeminiClient:
             model=self._model,
             tool_calls=tool_calls,
         )
+
+
+class _HTTPResponseProtocol(Protocol):
+    def read(self) -> bytes: ...
+    def __enter__(self) -> _HTTPResponseProtocol: ...
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None: ...
+
+
+class _HTTPTransport(Protocol):
+    def __call__(
+        self,
+        request: urllib.request.Request,
+        *,
+        timeout: float,
+    ) -> _HTTPResponseProtocol: ...
+
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen_direct_loopback(
+    request: urllib.request.Request,
+    *,
+    timeout: float,
+) -> _HTTPResponseProtocol:
+    hostname = urllib.parse.urlparse(request.full_url).hostname
+    if hostname in _LOOPBACK_HOSTS:
+        return cast(_HTTPResponseProtocol, _DIRECT_OPENER.open(request, timeout=timeout))
+    return cast(
+        _HTTPResponseProtocol,
+        urllib.request.urlopen(request, timeout=timeout),
+    )
+
+
+def _optional_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _to_ollama_messages(messages: Sequence[LLMMessage]) -> list[dict[str, Any]]:
+    serialized: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.role == "tool":
+            assert msg.tool_name is not None
+            tool_entry: dict[str, Any] = {
+                "role": "tool",
+                "tool_name": msg.tool_name,
+                "content": msg.content,
+            }
+            if msg.tool_call_id is not None:
+                tool_entry["tool_call_id"] = msg.tool_call_id
+            serialized.append(tool_entry)
+            continue
+
+        entry: dict[str, Any] = {"role": msg.role, "content": msg.content}
+        if msg.role == "assistant" and msg.tool_calls:
+            raw_calls: list[dict[str, Any]] = []
+            for tc in msg.tool_calls:
+                call_obj: dict[str, Any] = {
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": dict(tc.arguments),
+                    },
+                }
+                if tc.call_id is not None:
+                    call_obj["id"] = tc.call_id
+                raw_calls.append(call_obj)
+            entry["tool_calls"] = raw_calls
+        serialized.append(entry)
+    return serialized
+
+
+def _to_ollama_tools(tools: Sequence[ToolDefinition]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+            },
+        }
+        for tool in tools
+    ]
+
+
+def _parse_ollama_tool_calls(raw_calls: Any) -> tuple[ToolCall, ...]:
+    if raw_calls is None:
+        return ()
+    if not isinstance(raw_calls, list):
+        raise LLMError("Invalid Ollama /api/chat response: 'tool_calls' must be a list.")
+
+    parsed: list[ToolCall] = []
+    for item in raw_calls:
+        if not isinstance(item, dict):
+            raise LLMError(
+                "Invalid Ollama /api/chat response: each entry in 'tool_calls' must be an object."
+            )
+        func = item.get("function")
+        if not isinstance(func, dict):
+            raise LLMError(
+                "Invalid Ollama /api/chat response: 'tool_calls' entry missing 'function' object."
+            )
+        name = func.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise LLMError(
+                "Invalid Ollama /api/chat response: 'tool_calls' entry missing function 'name'."
+            )
+
+        raw_args = func.get("arguments")
+        if raw_args is None:
+            arguments: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            arguments = dict(raw_args)
+        elif isinstance(raw_args, str):
+            try:
+                decoded = json.loads(raw_args)
+            except json.JSONDecodeError as exc:
+                raise LLMError(
+                    f"Invalid Ollama /api/chat response: malformed JSON in 'tool_calls' arguments for {name!r}: {exc}"
+                ) from exc
+            if not isinstance(decoded, dict):
+                raise LLMError(
+                    f"Invalid Ollama /api/chat response: 'tool_calls' arguments for {name!r} must decode to a JSON object."
+                )
+            arguments = decoded
+        else:
+            raise LLMError(
+                f"Invalid Ollama /api/chat response: invalid 'tool_calls' arguments type for {name!r}."
+            )
+
+        raw_id = item.get("id")
+        call_id = raw_id if isinstance(raw_id, str) and raw_id else None
+        parsed.append(ToolCall(name=name, arguments=arguments, call_id=call_id))
+    return tuple(parsed)
+
+
+def _extract_ollama_http_error(exc: urllib.error.HTTPError) -> str:
+    raw_body = ""
+    try:
+        raw_bytes = exc.read()
+        raw_body = raw_bytes.decode("utf-8", errors="replace").strip()
+    except (OSError, http.client.HTTPException):
+        raw_body = ""
+    finally:
+        exc.close()
+
+    if raw_body:
+        try:
+            payload = json.loads(raw_body)
+        except json.JSONDecodeError:
+            return raw_body
+        if isinstance(payload, dict):
+            error_msg = payload.get("error")
+            if isinstance(error_msg, str) and error_msg:
+                return error_msg
+        return raw_body
+    return str(exc.reason)
+
+
+class OllamaClient:
+    """Local Ollama LLM adapter calling POST /api/chat directly."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = DEFAULT_OLLAMA_BASE_URL,
+        model: str = DEFAULT_OLLAMA_MODEL,
+        timeout_s: float = DEFAULT_OLLAMA_TIMEOUT_S,
+        transport: _HTTPTransport | None = None,
+    ) -> None:
+        cleaned_url = base_url.strip().rstrip("/")
+        parsed = urllib.parse.urlparse(cleaned_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(
+                f"Invalid Ollama base_url {base_url!r}: expected http(s)://host[:port]."
+            )
+        cleaned_model = model.strip()
+        if not cleaned_model:
+            raise ValueError("Ollama model must not be empty.")
+        if (
+            isinstance(timeout_s, bool)
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            raise ValueError("Ollama timeout_s must be a positive finite number.")
+
+        self._chat_url = f"{cleaned_url}/api/chat"
+        self._model = cleaned_model
+        self._timeout_s = float(timeout_s)
+        self._transport: _HTTPTransport = (
+            transport if transport is not None else _urlopen_direct_loopback
+        )
+
+    def generate(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        temperature: float = 0.0,
+        tools: Sequence[ToolDefinition] | None = None,
+    ) -> LLMResponse:
+        body: dict[str, Any] = {
+            "model": self._model,
+            "messages": _to_ollama_messages(messages),
+            "stream": False,
+            "options": {"temperature": temperature},
+        }
+        if tools:
+            body["tools"] = _to_ollama_tools(tools)
+
+        request = urllib.request.Request(
+            self._chat_url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        started = time.perf_counter()
+        try:
+            with self._transport(request, timeout=self._timeout_s) as response:
+                raw_bytes = response.read()
+        except urllib.error.HTTPError as exc:
+            detail = _extract_ollama_http_error(exc)
+            raise LLMError(f"Ollama API error ({exc.code}): {detail}") from exc
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+        ) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            raise LLMError(
+                f"Impossible de joindre le serveur Ollama sur {self._chat_url} ({reason}). "
+                "Vérifiez qu'Ollama est démarré (ex. `ollama serve`)."
+            ) from exc
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LLMError(
+                f"Invalid JSON returned by Ollama /api/chat ({self._chat_url}): {exc}"
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise LLMError("Invalid Ollama /api/chat response: expected a JSON object.")
+        if payload.get("error"):
+            raise LLMError(f"Ollama API error: {payload['error']}")
+
+        message = payload.get("message")
+        if not isinstance(message, dict):
+            raise LLMError(
+                "Invalid Ollama /api/chat response: missing 'message' object."
+            )
+
+        raw_content = message.get("content", "")
+        if raw_content is None:
+            text = ""
+        elif isinstance(raw_content, str):
+            text = raw_content
+        else:
+            raise LLMError(
+                "Invalid Ollama /api/chat response: 'message.content' must be a string."
+            )
+
+        tool_calls = _parse_ollama_tool_calls(message.get("tool_calls"))
+        prompt_tokens = _optional_int(payload.get("prompt_eval_count"))
+        completion_tokens = _optional_int(payload.get("eval_count"))
+
+        return LLMResponse(
+            text=text,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            latency_ms=elapsed_ms,
+            model=self._model,
+            tool_calls=tool_calls,
+        )
+
+
+def create_llm_client(
+    settings: Settings,
+    provider: LLMProvider = "gemini",
+    model_override: str | None = None,
+) -> LLMClient:
+    """Instantiate the configured LLM provider adapter from application settings."""
+    if provider == "gemini":
+        return GeminiClient(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model if model_override is None else model_override,
+        )
+    if provider == "ollama":
+        return OllamaClient(
+            base_url=settings.ollama_base_url,
+            model=settings.ollama_model if model_override is None else model_override,
+            timeout_s=settings.ollama_timeout_s,
+        )
+    raise ValueError(f"Unsupported LLM provider: {provider!r}")

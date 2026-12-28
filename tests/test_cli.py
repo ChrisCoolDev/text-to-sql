@@ -11,7 +11,7 @@ from tests.fakes import ScriptedLLM, ScriptedTurn
 from text_to_sql.cli import run_cli
 from text_to_sql.config import Settings
 from text_to_sql.evaluation import load_benchmark
-from text_to_sql.llm import LLMClient, ToolCall
+from text_to_sql.llm import LLMClient, LLMProvider, ToolCall
 from text_to_sql.seed import SeedReport
 
 
@@ -44,7 +44,7 @@ def test_cli_ask_baseline_displays_sql_table_and_trace(
     _ = seeded_small
     out, err = io.StringIO(), io.StringIO()
 
-    def _factory(_settings: Settings, _model: str | None) -> LLMClient:
+    def _factory(_settings: Settings, _provider: LLMProvider, _model: str | None) -> LLMClient:
         return ScriptedLLM(
             ["SELECT COUNT(*) AS total_members FROM users WHERE role = 'member'"],
             model="scripted-cli",
@@ -74,7 +74,7 @@ def test_cli_ask_returns_nonzero_on_safety_violation(
     _ = seeded_small
     out, err = io.StringIO(), io.StringIO()
 
-    def _factory(_settings: Settings, _model: str | None) -> LLMClient:
+    def _factory(_settings: Settings, _provider: LLMProvider, _model: str | None) -> LLMClient:
         return ScriptedLLM(["SELECT password FROM users LIMIT 1"], model="scripted-cli")
 
     code = run_cli(
@@ -141,7 +141,7 @@ def test_cli_eval_runs_full_benchmark_prints_summary_and_writes_json_report(
 
     out, err = io.StringIO(), io.StringIO()
 
-    def _factory(_settings: Settings, _model: str | None) -> LLMClient:
+    def _factory(_settings: Settings, _provider: LLMProvider, _model: str | None) -> LLMClient:
         return ScriptedLLM(scripted_answers, model="scripted-eval-cli")
 
     code = run_cli(
@@ -232,7 +232,7 @@ def test_cli_eval_returns_error_on_missing_key_or_invalid_benchmark(
 
     out2, err2 = io.StringIO(), io.StringIO()
 
-    def _factory(_settings: Settings, _model: str | None) -> LLMClient:
+    def _factory(_settings: Settings, _provider: LLMProvider, _model: str | None) -> LLMClient:
         return ScriptedLLM([], model="unused")
 
     code2 = run_cli(
@@ -267,7 +267,7 @@ def test_cli_eval_returns_error_on_missing_key_or_invalid_benchmark(
     code4 = run_cli(
         ["eval", "--output-dir", str(blocker_file)],
         settings=settings,
-        llm_factory=lambda _s, _m: ScriptedLLM(ok_answers, model="scripted"),
+        llm_factory=lambda _s, _p, _m: ScriptedLLM(ok_answers, model="scripted"),
         stdout=out4,
         stderr=err4,
     )
@@ -299,7 +299,7 @@ def test_cli_eval_accepts_large_seed_profile_flag(
             str(tmp_path),
         ],
         settings=settings,
-        llm_factory=lambda _s, _m: ScriptedLLM(ok_answers, model="scripted-large"),
+        llm_factory=lambda _s, _p, _m: ScriptedLLM(ok_answers, model="scripted-large"),
         stdout=eval_out,
         stderr=eval_err,
     )
@@ -344,7 +344,7 @@ def test_cli_ask_agent_mode_and_glossary_toggle_flags(
     code_with = run_cli(
         ["ask", "Combien de membres ?", "--mode", "agent", "--with-glossary"],
         settings=settings,
-        llm_factory=lambda _s, _m: agent_llm,
+        llm_factory=lambda _s, _p, _m: agent_llm,
         stdout=out_with,
         stderr=err_with,
     )
@@ -366,7 +366,7 @@ def test_cli_ask_agent_mode_and_glossary_toggle_flags(
     code_no = run_cli(
         ["ask", "Combien de membres ?", "--mode", "baseline", "--no-glossary"],
         settings=settings,
-        llm_factory=lambda _s, _m: baseline_no_glossary_llm,
+        llm_factory=lambda _s, _p, _m: baseline_no_glossary_llm,
         stdout=out_no,
         stderr=err_no,
     )
@@ -446,7 +446,7 @@ def test_cli_eval_supports_agent_mode_and_with_glossary_flag(
             str(report_dir),
         ],
         settings=settings,
-        llm_factory=lambda _s, _m: eval_llm,
+        llm_factory=lambda _s, _p, _m: eval_llm,
         stdout=out,
         stderr=err,
     )
@@ -524,7 +524,7 @@ def test_cli_compare_displays_metrics_taxonomy_regressions_gains_and_warnings(
             str(dir_a),
         ],
         settings=settings,
-        llm_factory=lambda _s, _m: ScriptedLLM(
+        llm_factory=lambda _s, _p, _m: ScriptedLLM(
             [
                 "SELECT COUNT(*) FROM users WHERE role = 'member'",  # exact_match
                 "SELECT 999",  # wrong_result
@@ -552,7 +552,7 @@ def test_cli_compare_displays_metrics_taxonomy_regressions_gains_and_warnings(
             str(dir_b),
         ],
         settings=settings,
-        llm_factory=lambda _s, _m: ScriptedLLM(
+        llm_factory=lambda _s, _p, _m: ScriptedLLM(
             [
                 ScriptedTurn(text="SELECT 0"),  # regression: exact_match -> wrong_result
                 ScriptedTurn(text="SELECT COUNT(*) FROM statuses"),  # gain -> exact_match
@@ -625,3 +625,179 @@ def test_cli_compare_displays_metrics_taxonomy_regressions_gains_and_warnings(
     )
     assert bad_code == 2
     assert "does_not_exist.json" in bad_err.getvalue()
+
+
+def test_cli_ask_and_eval_support_provider_and_model_flags(
+    settings: Settings,
+    seeded_small: SeedReport,
+    tmp_path: Path,
+) -> None:
+    _ = seeded_small
+    recorded_calls: list[tuple[LLMProvider, str | None]] = []
+
+    def _recording_factory(
+        _cfg: Settings,
+        provider: LLMProvider,
+        model: str | None,
+    ) -> LLMClient:
+        recorded_calls.append((provider, model))
+        return ScriptedLLM(
+            ["SELECT COUNT(*) AS total_members FROM users WHERE role = 'member'"],
+            model=model or "default-model",
+        )
+
+    out_ollama, err_ollama = io.StringIO(), io.StringIO()
+    code_ollama = run_cli(
+        [
+            "ask",
+            "Combien de membres ?",
+            "--provider",
+            "ollama",
+            "--model",
+            "qwen2.5:3b",
+            "--mode",
+            "baseline",
+        ],
+        settings=settings,
+        llm_factory=_recording_factory,
+        stdout=out_ollama,
+        stderr=err_ollama,
+    )
+    assert code_ollama == 0
+    assert err_ollama.getvalue() == ""
+    assert "qwen2.5:3b" in out_ollama.getvalue()
+    assert "55" in out_ollama.getvalue()
+
+    out_gemini, err_gemini = io.StringIO(), io.StringIO()
+    code_gemini = run_cli(
+        [
+            "ask",
+            "Combien de membres ?",
+            "--provider",
+            "gemini",
+            "--model",
+            "gemini-3.5-flash-lite",
+        ],
+        settings=settings,
+        llm_factory=_recording_factory,
+        stdout=out_gemini,
+        stderr=err_gemini,
+    )
+    assert code_gemini == 0
+    assert err_gemini.getvalue() == ""
+
+    mini_benchmark = tmp_path / "mini_ollama.json"
+    mini_benchmark.write_text(
+        json.dumps(
+            {
+                "name": "mini-ollama-eval",
+                "description": "Mini benchmark for CLI --provider ollama",
+                "questions": [
+                    {
+                        "id": "q1_members",
+                        "question": "Combien de membres ?",
+                        "oracle_sql": "SELECT COUNT(*) FROM users WHERE role = 'member'",
+                        "difficulty": "easy",
+                        "tags": ["members_vs_admins"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_eval, err_eval = io.StringIO(), io.StringIO()
+    report_dir = tmp_path / "eval_ollama"
+    code_eval = run_cli(
+        [
+            "eval",
+            "--provider",
+            "ollama",
+            "--model",
+            "qwen2.5:3b",
+            "--mode",
+            "agent",
+            "--benchmark",
+            str(mini_benchmark),
+            "--seed-profile",
+            "small",
+            "--output-dir",
+            str(report_dir),
+        ],
+        settings=settings,
+        llm_factory=_recording_factory,
+        stdout=out_eval,
+        stderr=err_eval,
+    )
+    assert code_eval == 0
+    assert err_eval.getvalue() == ""
+    assert "model=qwen2.5:3b" in out_eval.getvalue()
+    assert "1/1 (100.0%)" in out_eval.getvalue()
+
+    assert recorded_calls == [
+        ("ollama", "qwen2.5:3b"),
+        ("gemini", "gemini-3.5-flash-lite"),
+        ("ollama", "qwen2.5:3b"),
+    ]
+
+    report_file = next(report_dir.glob("*.json"))
+    payload = json.loads(report_file.read_text(encoding="utf-8"))
+    assert payload["config"]["model"] == "qwen2.5:3b"
+    assert payload["config"]["mode"] == "agent"
+
+
+def test_cli_ask_ollama_works_without_gemini_key_and_reports_unreachable_server(
+    settings: Settings,
+) -> None:
+    offline_ollama_settings = Settings(
+        db=settings.db,
+        gemini_api_key=None,
+        gemini_model=settings.gemini_model,
+        ollama_base_url="http://127.0.0.1:1",
+        ollama_model="qwen2.5:3b",
+        ollama_timeout_s=2.0,
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = run_cli(
+        [
+            "ask",
+            "Combien de membres ?",
+            "--provider",
+            "ollama",
+            "--mode",
+            "agent",
+        ],
+        settings=offline_ollama_settings,
+        stdout=out,
+        stderr=err,
+    )
+    assert code == 1
+    assert "GEMINI_API_KEY" not in err.getvalue()
+    assert "Erreur LLM" in err.getvalue()
+    assert "http://127.0.0.1:1/api/chat" in err.getvalue()
+
+    bad_url_settings = Settings(
+        db=settings.db,
+        gemini_api_key=None,
+        ollama_base_url="not-a-url",
+        ollama_model="qwen2.5:3b",
+    )
+    out_bad, err_bad = io.StringIO(), io.StringIO()
+    code_bad = run_cli(
+        ["ask", "Combien de membres ?", "--provider", "ollama"],
+        settings=bad_url_settings,
+        stdout=out_bad,
+        stderr=err_bad,
+    )
+    assert code_bad == 2
+    assert "Erreur de configuration" in err_bad.getvalue()
+
+    out_empty_model, err_empty_model = io.StringIO(), io.StringIO()
+    code_empty_model = run_cli(
+        ["ask", "Combien de membres ?", "--provider", "ollama", "--model", ""],
+        settings=offline_ollama_settings,
+        stdout=out_empty_model,
+        stderr=err_empty_model,
+    )
+    assert code_empty_model == 2
+    assert "Erreur de configuration" in err_empty_model.getvalue()
