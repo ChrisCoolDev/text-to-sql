@@ -6,9 +6,9 @@ import argparse
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal, TextIO
+from typing import Any, TextIO
 
-from text_to_sql.ask import AskResult, ask
+from text_to_sql.ask import SUPPORTED_MODES, AskMode, AskResult, ask
 from text_to_sql.config import Settings, load_settings
 from text_to_sql.db import DatabaseExecutor
 from text_to_sql.evaluation import (
@@ -24,7 +24,6 @@ from text_to_sql.llm import GeminiClient, LLMClient, LLMError
 from text_to_sql.seed import SEED_PROFILES, SeedProfile, seed_database
 
 LLMFactory = Callable[[Settings, str | None], LLMClient]
-_SUPPORTED_MODES: tuple[str, ...] = ("baseline",)
 
 
 def _default_llm_factory(settings: Settings, model_override: str | None) -> LLMClient:
@@ -99,14 +98,28 @@ def _print_ask_result(result: AskResult, *, stdout: TextIO, stderr: TextIO) -> N
 
     tokens = _format_tokens(result.prompt_tokens, result.completion_tokens)
     steps_summary = ", ".join(
-        f"{step.kind}({step.latency_ms:.1f}ms, ok={step.ok})"
+        (
+            f"{step.kind}:{step.tool_name}({step.latency_ms:.1f}ms, ok={step.ok})"
+            if step.tool_name
+            else f"{step.kind}({step.latency_ms:.1f}ms, ok={step.ok})"
+        )
         for step in result.trace
     )
     print(
-        f"\nTrace: mode={result.mode} model={result.model} "
+        f"\nTrace: mode={result.mode} model={result.model} glossary={result.with_glossary} "
         f"latency={result.latency_ms:.1f}ms {tokens} steps=[{steps_summary}]",
         file=stdout,
     )
+    if result.mode == "agent" and result.trace:
+        for step in result.trace:
+            turn_prefix = f"t{step.turn} " if step.turn is not None else ""
+            label = f"{step.kind}:{step.tool_name}" if step.tool_name else step.kind
+            sql_note = f" | sql={step.sql}" if step.sql else ""
+            print(
+                f"  - {turn_prefix}{label} [{step.latency_ms:.1f}ms, ok={step.ok}] "
+                f"{step.detail}{sql_note}",
+                file=stdout,
+            )
 
 
 def _print_eval_report(report: EvalReport, *, stdout: TextIO) -> None:
@@ -169,6 +182,23 @@ def _print_eval_report(report: EvalReport, *, stdout: TextIO) -> None:
         print(f"\nRapport JSON: {report.report_path}", file=stdout)
 
 
+def _add_glossary_flags(subparser: argparse.ArgumentParser) -> None:
+    group = subparser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--with-glossary",
+        dest="with_glossary",
+        action="store_true",
+        help="Injecte les règles métier du glossaire dans le contexte envoyé au LLM",
+    )
+    group.add_argument(
+        "--no-glossary",
+        dest="with_glossary",
+        action="store_false",
+        help="Désactive l'injection du glossaire métier (par défaut)",
+    )
+    subparser.set_defaults(with_glossary=False)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="text-to-sql",
@@ -194,7 +224,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ask_parser.add_argument("question", help="Question en langage naturel")
     ask_parser.add_argument(
         "--mode",
-        choices=_SUPPORTED_MODES,
+        choices=SUPPORTED_MODES,
         default="baseline",
         help="Mode d'exécution",
     )
@@ -203,6 +233,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Identifiant du modèle LLM (par défaut GEMINI_MODEL)",
     )
+    _add_glossary_flags(ask_parser)
 
     eval_parser = subparsers.add_parser(
         "eval",
@@ -210,7 +241,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     eval_parser.add_argument(
         "--mode",
-        choices=_SUPPORTED_MODES,
+        choices=SUPPORTED_MODES,
         default="baseline",
         help="Mode d'exécution à évaluer",
     )
@@ -219,6 +250,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Identifiant du modèle LLM (par défaut GEMINI_MODEL)",
     )
+    _add_glossary_flags(eval_parser)
     eval_parser.add_argument(
         "--benchmark",
         default=None,
@@ -267,8 +299,19 @@ def run_cli(
         if initialized is None:
             return 2
         llm, executor = initialized
+        ask_mode: AskMode = args.mode
+        ask_with_glossary: bool = args.with_glossary
         try:
-            result = ask(args.question, executor=executor, llm=llm, mode=args.mode)
+            result = ask(
+                args.question,
+                executor=executor,
+                llm=llm,
+                mode=ask_mode,
+                with_glossary=ask_with_glossary,
+            )
+        except ValueError as exc:
+            print(f"Erreur de configuration : {exc}", file=stderr)
+            return 2
         except LLMError as exc:
             print(f"Erreur LLM : {exc}", file=stderr)
             return 1
@@ -289,7 +332,8 @@ def run_cli(
             return 2
         llm, executor = initialized
 
-        mode_arg: Literal["baseline"] = args.mode
+        mode_arg: AskMode = args.mode
+        with_glossary_arg: bool = args.with_glossary
         try:
             eval_report = run_eval(
                 dataset.questions,
@@ -299,13 +343,17 @@ def run_cli(
                     executor=executor,
                     llm=llm,
                     mode=mode_arg,
+                    with_glossary=with_glossary_arg,
                 ),
                 mode=mode_arg,
-                with_glossary=False,
+                with_glossary=with_glossary_arg,
                 seed_profile=args.seed_profile,
                 benchmark_name=dataset.name,
                 output_dir=Path(args.output_dir),
             )
+        except ValueError as exc:
+            print(f"Erreur de configuration : {exc}", file=stderr)
+            return 2
         except (LLMError, OracleExecutionError, OSError) as exc:
             print(f"Erreur d'évaluation : {exc}", file=stderr)
             return 1

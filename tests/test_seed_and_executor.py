@@ -235,3 +235,56 @@ def test_introspect_authorized_schema_exposes_17_tables_and_excludes_all_secrets
     assert ("user_id", "users", "id") in sub_fks
     assert ("status_id", "statuses", "id") in sub_fks
     assert ("granted_by", "users", "id") in sub_fks
+
+
+def test_executor_inspection_and_sampling_tools_respect_column_grants(
+    executor: DatabaseExecutor,
+) -> None:
+    summaries = executor.list_authorized_tables()
+    summary_by_name = {s.name: s for s in summaries}
+    assert set(summary_by_name) == AUTHORIZED_17_TABLES
+    assert "two_factor_auths" not in summary_by_name
+    assert summary_by_name["users"].estimated_rows == 60
+    assert summary_by_name["statuses"].estimated_rows == 6
+
+    users_desc = executor.describe_authorized_table("users")
+    assert users_desc is not None
+    user_cols = {c.name for c in users_desc.columns}
+    assert "password" not in user_cols
+    assert "remember_token" not in user_cols
+    assert {"id", "email", "role", "kyc_status", "status_id"} <= user_cols
+    assert any(idx.primary and idx.columns == ("id",) for idx in users_desc.indexes)
+
+    tx_desc = executor.describe_authorized_table("transactions")
+    assert tx_desc is not None
+    tx_index_names = {idx.name for idx in tx_desc.indexes}
+    assert "idx_transactions_user_status" in tx_index_names
+    user_status_idx = next(
+        idx for idx in tx_desc.indexes if idx.name == "idx_transactions_user_status"
+    )
+    assert user_status_idx.columns == ("user_id", "status")
+
+    assert executor.describe_authorized_table("two_factor_auths") is None
+    assert executor.describe_authorized_table("nonexistent_table") is None
+
+    # sample_authorized_rows must work on restricted tables without SELECT *
+    users_sample = executor.sample_authorized_rows("users", limit=10)
+    assert users_sample.ok
+    assert len(users_sample.rows) == 5  # capped to 5
+    assert "password" not in users_sample.columns
+    assert "remember_token" not in users_sample.columns
+    assert "email" in users_sample.columns
+
+    payout_sample = executor.sample_authorized_rows("payout_requests", limit=3)
+    assert payout_sample.ok
+    assert len(payout_sample.rows) == 3
+    assert "payment_details" not in payout_sample.columns
+    assert "amount" in payout_sample.columns
+
+    forbidden_sample = executor.sample_authorized_rows("two_factor_auths", limit=3)
+    assert not forbidden_sample.ok
+    assert forbidden_sample.error_kind == "safety_violation"
+
+    missing_sample = executor.sample_authorized_rows("nonexistent_table", limit=3)
+    assert not missing_sample.ok
+    assert missing_sample.error_kind == "syntax_or_runtime_error"

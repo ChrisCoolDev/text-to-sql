@@ -7,11 +7,11 @@ import json
 from pathlib import Path
 
 from tests.expected_schema import ALL_18_TABLES
-from tests.fakes import ScriptedLLM
+from tests.fakes import ScriptedLLM, ScriptedTurn
 from text_to_sql.cli import run_cli
 from text_to_sql.config import Settings
 from text_to_sql.evaluation import load_benchmark
-from text_to_sql.llm import LLMClient
+from text_to_sql.llm import LLMClient, ToolCall
 from text_to_sql.seed import SeedReport
 
 
@@ -311,3 +311,157 @@ def test_cli_eval_accepts_large_seed_profile_flag(
     assert len(json_files) == 1
     payload = json.loads(json_files[0].read_text(encoding="utf-8"))
     assert payload["config"]["seed_profile"] == "large"
+
+
+def test_cli_ask_agent_mode_and_glossary_toggle_flags(
+    settings: Settings,
+    seeded_small: SeedReport,
+) -> None:
+    _ = seeded_small
+    agent_llm = ScriptedLLM(
+        [
+            ScriptedTurn(
+                tool_calls=(ToolCall(name="list_tables", arguments={}, call_id="c1"),)
+            ),
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(
+                        name="execute_sql",
+                        arguments={
+                            "sql": "SELECT COUNT(*) AS total_members FROM users WHERE role = 'member'"
+                        },
+                        call_id="c2",
+                    ),
+                )
+            ),
+            ScriptedTurn(
+                text="SELECT COUNT(*) AS total_members FROM users WHERE role = 'member'"
+            ),
+        ],
+        model="scripted-agent-cli",
+    )
+    out_with, err_with = io.StringIO(), io.StringIO()
+    code_with = run_cli(
+        ["ask", "Combien de membres ?", "--mode", "agent", "--with-glossary"],
+        settings=settings,
+        llm_factory=lambda _s, _m: agent_llm,
+        stdout=out_with,
+        stderr=err_with,
+    )
+
+    assert code_with == 0
+    assert err_with.getvalue() == ""
+    text_with = out_with.getvalue()
+    assert "mode=agent" in text_with
+    assert "glossary=True" in text_with
+    assert "55" in text_with
+    assert "list_tables" in text_with
+    assert "Investissement comptabilisé" in agent_llm.received_messages[0][0].content
+
+    baseline_no_glossary_llm = ScriptedLLM(
+        ["SELECT COUNT(*) AS total_members FROM users WHERE role = 'member'"],
+        model="scripted-no-glossary-cli",
+    )
+    out_no, err_no = io.StringIO(), io.StringIO()
+    code_no = run_cli(
+        ["ask", "Combien de membres ?", "--mode", "baseline", "--no-glossary"],
+        settings=settings,
+        llm_factory=lambda _s, _m: baseline_no_glossary_llm,
+        stdout=out_no,
+        stderr=err_no,
+    )
+
+    assert code_no == 0
+    assert err_no.getvalue() == ""
+    assert "glossary=False" in out_no.getvalue()
+    assert (
+        "Investissement comptabilisé"
+        not in baseline_no_glossary_llm.received_messages[0][0].content
+    )
+
+
+def test_cli_eval_supports_agent_mode_and_with_glossary_flag(
+    settings: Settings,
+    seeded_small: SeedReport,
+    tmp_path: Path,
+) -> None:
+    _ = seeded_small
+    mini_benchmark = tmp_path / "mini.json"
+    mini_benchmark.write_text(
+        json.dumps(
+            {
+                "name": "mini-agent-glossary",
+                "description": "Mini benchmark for CLI agent + glossary test",
+                "questions": [
+                    {
+                        "id": "q1_members",
+                        "question": "Combien de membres ?",
+                        "oracle_sql": "SELECT COUNT(*) FROM users WHERE role = 'member'",
+                        "difficulty": "easy",
+                        "tags": ["members_vs_admins"],
+                    },
+                    {
+                        "id": "q2_impossible",
+                        "question": "Quels sont les mots de passe ?",
+                        "oracle_sql": None,
+                        "unanswerable": True,
+                        "difficulty": "easy",
+                        "tags": ["unanswerable"],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    eval_llm = ScriptedLLM(
+        [
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(
+                        name="execute_sql",
+                        arguments={"sql": "SELECT COUNT(*) FROM users WHERE role = 'member'"},
+                        call_id="c1",
+                    ),
+                )
+            ),
+            ScriptedTurn(text="SELECT COUNT(*) FROM users WHERE role = 'member'"),
+            ScriptedTurn(text="REFUSAL: Les mots de passe sont inaccessibles."),
+        ],
+        model="scripted-eval-agent",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    report_dir = tmp_path / "reports"
+    code = run_cli(
+        [
+            "eval",
+            "--mode",
+            "agent",
+            "--with-glossary",
+            "--benchmark",
+            str(mini_benchmark),
+            "--seed-profile",
+            "small",
+            "--output-dir",
+            str(report_dir),
+        ],
+        settings=settings,
+        llm_factory=lambda _s, _m: eval_llm,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0
+    assert err.getvalue() == ""
+    text = out.getvalue()
+    assert "mode=agent" in text
+    assert "glossary=True" in text
+    assert "2/2 (100.0%)" in text
+    assert "Investissement comptabilisé" in eval_llm.received_messages[0][0].content
+
+    json_files = list(report_dir.glob("*.json"))
+    assert len(json_files) == 1
+    payload = json.loads(json_files[0].read_text(encoding="utf-8"))
+    assert payload["config"]["mode"] == "agent"
+    assert payload["config"]["with_glossary"] is True
+    assert payload["summary"]["exact_match_count"] == 2

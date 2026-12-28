@@ -12,6 +12,8 @@ from text_to_sql.llm import (
     LLMError,
     LLMMessage,
     LLMRateLimitError,
+    ToolCall,
+    ToolDefinition,
 )
 
 
@@ -222,3 +224,143 @@ def test_gemini_client_wraps_network_transport_errors_in_llm_error(
 def test_gemini_client_requires_api_key_when_no_sdk_client_provided() -> None:
     with pytest.raises(ValueError, match="GEMINI_API_KEY"):
         GeminiClient(api_key=None, model="gemini-flash-latest")
+
+
+def test_gemini_client_sends_tools_parses_function_calls_and_roundtrips_tool_responses() -> None:
+    fc_part_1 = genai_types.Part(
+        function_call=genai_types.FunctionCall(
+            id="call-1",
+            name="describe_table",
+            args={"table_name": "users"},
+        ),
+        thought_signature=b"sig-123",
+    )
+    fc_part_2 = genai_types.Part(
+        function_call=genai_types.FunctionCall(
+            id="call-2",
+            name="list_tables",
+            args={},
+        ),
+    )
+    tool_call_response = genai_types.GenerateContentResponse(
+        candidates=[
+            genai_types.Candidate(
+                content=genai_types.Content(role="model", parts=[fc_part_1, fc_part_2])
+            )
+        ],
+        usage_metadata=genai_types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=200,
+            candidates_token_count=15,
+            total_token_count=215,
+        ),
+    )
+    final_response = _recorded_response("SELECT COUNT(*) FROM users WHERE role = 'member'")
+
+    fake_sdk = _FakeSDKClient([tool_call_response, final_response])
+    client = GeminiClient(model="gemini-3.5-flash-lite", sdk_client=fake_sdk)
+
+    tools = (
+        ToolDefinition(
+            name="describe_table",
+            description="Describe authorized columns, foreign keys, and indexes.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "table_name": {"type": "string", "description": "Table name"}
+                },
+                "required": ["table_name"],
+            },
+        ),
+        ToolDefinition(
+            name="list_tables",
+            description="List authorized tables.",
+            parameters={"type": "object", "properties": {}, "required": []},
+        ),
+    )
+
+    turn1 = client.generate(
+        [
+            LLMMessage(role="system", content="Agent system prompt"),
+            LLMMessage(role="user", content="Combien de membres ?"),
+        ],
+        temperature=0.0,
+        tools=tools,
+    )
+
+    assert turn1.text == ""
+    assert turn1.tool_calls == (
+        ToolCall(
+            name="describe_table",
+            arguments={"table_name": "users"},
+            call_id="call-1",
+            provider_signature=b"sig-123",
+        ),
+        ToolCall(
+            name="list_tables",
+            arguments={},
+            call_id="call-2",
+            provider_signature=None,
+        ),
+    )
+    assert turn1.prompt_tokens == 200
+    assert turn1.completion_tokens == 15
+
+    call1 = fake_sdk.models.calls[0]
+    assert call1.config.tools is not None
+    assert len(call1.config.tools) == 1
+    first_tool = call1.config.tools[0]
+    assert isinstance(first_tool, genai_types.Tool)
+    assert first_tool.function_declarations is not None
+    assert [fd.name for fd in first_tool.function_declarations] == [
+        "describe_table",
+        "list_tables",
+    ]
+    assert call1.config.automatic_function_calling is not None
+    assert call1.config.automatic_function_calling.disable is True
+
+    turn2 = client.generate(
+        [
+            LLMMessage(role="system", content="Agent system prompt"),
+            LLMMessage(role="user", content="Combien de membres ?"),
+            LLMMessage(role="assistant", content="", tool_calls=turn1.tool_calls),
+            LLMMessage(
+                role="tool",
+                tool_name="describe_table",
+                tool_call_id="call-1",
+                content='{"ok": true, "table": "users", "columns": ["id", "role"]}',
+            ),
+            LLMMessage(
+                role="tool",
+                tool_name="list_tables",
+                tool_call_id="call-2",
+                content='{"ok": true, "tables": ["users"]}',
+            ),
+        ],
+        temperature=0.0,
+        tools=tools,
+    )
+
+    assert turn2.text == "SELECT COUNT(*) FROM users WHERE role = 'member'"
+    assert turn2.tool_calls == ()
+
+    call2 = fake_sdk.models.calls[1]
+    assert [c.role for c in call2.contents] == ["user", "model", "user"]
+    model_parts = call2.contents[1].parts
+    assert model_parts is not None and len(model_parts) == 2
+    assert model_parts[0].function_call is not None
+    assert model_parts[0].function_call.name == "describe_table"
+    assert model_parts[0].thought_signature == b"sig-123"
+    assert model_parts[1].function_call is not None
+    assert model_parts[1].function_call.name == "list_tables"
+
+    tool_resp_parts = call2.contents[2].parts
+    assert tool_resp_parts is not None and len(tool_resp_parts) == 2
+    assert tool_resp_parts[0].function_response is not None
+    assert tool_resp_parts[0].function_response.name == "describe_table"
+    assert tool_resp_parts[0].function_response.response == {
+        "ok": True,
+        "table": "users",
+        "columns": ["id", "role"],
+    }
+    assert tool_resp_parts[1].function_response is not None
+    assert tool_resp_parts[1].function_response.name == "list_tables"

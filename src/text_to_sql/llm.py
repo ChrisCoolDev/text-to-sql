@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -30,9 +31,33 @@ _TRANSPORT_EXCEPTION_TUPLE: tuple[type[Exception], ...] = tuple(_TRANSPORT_EXCEP
 
 
 @dataclass(frozen=True)
+class ToolDefinition:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    name: str
+    arguments: dict[str, Any]
+    call_id: str | None = None
+    provider_signature: bytes | None = None
+
+
+@dataclass(frozen=True)
 class LLMMessage:
-    role: Literal["system", "user", "assistant"]
-    content: str
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+    tool_name: str | None = None
+    tool_call_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.role == "tool" and not self.tool_name:
+            raise ValueError("LLMMessage with role='tool' requires a non-empty tool_name.")
+        if self.role != "assistant" and self.tool_calls:
+            raise ValueError("Only assistant LLMMessage instances may carry tool_calls.")
 
 
 @dataclass(frozen=True)
@@ -42,6 +67,7 @@ class LLMResponse:
     completion_tokens: int | None
     latency_ms: float
     model: str
+    tool_calls: tuple[ToolCall, ...] = ()
 
 
 class LLMError(RuntimeError):
@@ -53,13 +79,14 @@ class LLMRateLimitError(LLMError):
 
 
 class LLMClient(Protocol):
-    """Minimal provider-agnostic interface for text generation."""
+    """Minimal provider-agnostic interface for text generation and tool calling."""
 
     def generate(
         self,
         messages: Sequence[LLMMessage],
         *,
         temperature: float = 0.0,
+        tools: Sequence[ToolDefinition] | None = None,
     ) -> LLMResponse: ...
 
 
@@ -80,6 +107,99 @@ class _GenAIClientProtocol(Protocol):
 
 def _is_rate_limit(exc: genai_errors.APIError) -> bool:
     return exc.code == 429 or "RESOURCE_EXHAUSTED" in str(exc)
+
+
+def _parse_tool_response_payload(raw_content: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw_content)
+    except json.JSONDecodeError:
+        return {"output": raw_content}
+    if isinstance(parsed, dict):
+        return parsed
+    return {"result": parsed}
+
+
+def _to_genai_contents(messages: Sequence[LLMMessage]) -> list[genai_types.Content]:
+    contents: list[genai_types.Content] = []
+    pending_tool_parts: list[genai_types.Part] = []
+
+    def _flush_tool_parts() -> None:
+        if pending_tool_parts:
+            contents.append(
+                genai_types.Content(role="user", parts=list(pending_tool_parts))
+            )
+            pending_tool_parts.clear()
+
+    for msg in messages:
+        if msg.role == "system":
+            continue
+        if msg.role == "tool":
+            assert msg.tool_name is not None
+            pending_tool_parts.append(
+                genai_types.Part.from_function_response(
+                    name=msg.tool_name,
+                    response=_parse_tool_response_payload(msg.content),
+                    id=msg.tool_call_id,
+                )
+            )
+            continue
+
+        _flush_tool_parts()
+
+        if msg.role == "assistant":
+            parts: list[genai_types.Part] = []
+            if msg.content:
+                parts.append(genai_types.Part.from_text(text=msg.content))
+            for tc in msg.tool_calls:
+                parts.append(
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id=tc.call_id,
+                            name=tc.name,
+                            args=dict(tc.arguments),
+                        ),
+                        thought_signature=tc.provider_signature,
+                    )
+                )
+            if not parts:
+                parts.append(genai_types.Part.from_text(text=""))
+            contents.append(genai_types.Content(role="model", parts=parts))
+        else:
+            contents.append(
+                genai_types.Content(
+                    role="user",
+                    parts=[genai_types.Part.from_text(text=msg.content)],
+                )
+            )
+
+    _flush_tool_parts()
+    return contents
+
+
+def _extract_genai_parts(
+    response: genai_types.GenerateContentResponse,
+) -> tuple[str, tuple[ToolCall, ...]]:
+    text_parts: list[str] = []
+    tool_calls: list[ToolCall] = []
+
+    candidates = response.candidates or []
+    if candidates:
+        content = candidates[0].content
+        parts = content.parts if content is not None and content.parts else []
+        for part in parts:
+            if part.text and not part.thought:
+                text_parts.append(part.text)
+            if part.function_call is not None and part.function_call.name:
+                tool_calls.append(
+                    ToolCall(
+                        name=part.function_call.name,
+                        arguments=dict(part.function_call.args or {}),
+                        call_id=part.function_call.id,
+                        provider_signature=part.thought_signature,
+                    )
+                )
+
+    return "".join(text_parts), tuple(tool_calls)
 
 
 class GeminiClient:
@@ -114,25 +234,31 @@ class GeminiClient:
         messages: Sequence[LLMMessage],
         *,
         temperature: float = 0.0,
+        tools: Sequence[ToolDefinition] | None = None,
     ) -> LLMResponse:
         system_parts = [msg.content for msg in messages if msg.role == "system"]
         system_instruction = "\n\n".join(system_parts) if system_parts else None
+        contents = _to_genai_contents(messages)
 
-        contents: list[genai_types.Content] = []
-        for msg in messages:
-            if msg.role == "system":
-                continue
-            role = "model" if msg.role == "assistant" else "user"
-            contents.append(
-                genai_types.Content(
-                    role=role,
-                    parts=[genai_types.Part.from_text(text=msg.content)],
+        genai_tools: genai_types.ToolListUnion | None = None
+        afc_config: genai_types.AutomaticFunctionCallingConfig | None = None
+        if tools:
+            declarations = [
+                genai_types.FunctionDeclaration(
+                    name=tool.name,
+                    description=tool.description,
+                    parameters_json_schema=tool.parameters,
                 )
-            )
+                for tool in tools
+            ]
+            genai_tools = [genai_types.Tool(function_declarations=declarations)]
+            afc_config = genai_types.AutomaticFunctionCallingConfig(disable=True)
 
         config = genai_types.GenerateContentConfig(
             system_instruction=system_instruction,
             temperature=temperature,
+            tools=genai_tools,
+            automatic_function_calling=afc_config,
         )
 
         started = time.perf_counter()
@@ -163,11 +289,13 @@ class GeminiClient:
         usage = response.usage_metadata
         prompt_tokens = usage.prompt_token_count if usage is not None else None
         completion_tokens = usage.candidates_token_count if usage is not None else None
+        text, tool_calls = _extract_genai_parts(response)
 
         return LLMResponse(
-            text=response.text or "",
+            text=text,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             latency_ms=elapsed_ms,
             model=self._model,
+            tool_calls=tool_calls,
         )
