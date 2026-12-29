@@ -364,3 +364,100 @@ def test_gemini_client_sends_tools_parses_function_calls_and_roundtrips_tool_res
     }
     assert tool_resp_parts[1].function_response is not None
     assert tool_resp_parts[1].function_response.name == "list_tables"
+
+
+def test_gemini_client_honors_server_retry_delay_on_429() -> None:
+    rate_limit_with_hint = genai_errors.ClientError(
+        429,
+        {
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded. Please retry in 12.5s.",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [{"retryDelay": "12s"}],
+            }
+        },
+    )
+    fake_sdk = _FakeSDKClient(
+        [rate_limit_with_hint, _recorded_response("SELECT 1")]
+    )
+    sleeps: list[float] = []
+    client = GeminiClient(
+        model="gemini-3.5-flash-lite",
+        sdk_client=fake_sdk,
+        max_retries=3,
+        base_delay_s=1.0,
+        sleep_fn=sleeps.append,
+    )
+
+    response = client.generate([LLMMessage(role="user", content="ping")])
+
+    assert response.text == "SELECT 1"
+    assert len(sleeps) == 1
+    assert sleeps[0] >= 12.5
+    assert sleeps[0] <= 14.0
+
+
+def test_gemini_client_default_backoff_covers_one_minute_rpm_window() -> None:
+    fake_sdk = _FakeSDKClient(
+        [_rate_limit_error() for _ in range(5)] + [_recorded_response("SELECT 1")]
+    )
+    sleeps: list[float] = []
+    client = GeminiClient(
+        model="gemini-3.5-flash-lite",
+        sdk_client=fake_sdk,
+        sleep_fn=sleeps.append,
+    )
+
+    response = client.generate([LLMMessage(role="user", content="ping")])
+
+    assert response.text == "SELECT 1"
+    assert len(sleeps) == 5
+    assert sum(sleeps) >= 60.0
+
+
+def test_gemini_client_retries_transient_503_unavailable_errors() -> None:
+    unavailable = genai_errors.ServerError(
+        503,
+        {
+            "error": {
+                "code": 503,
+                "message": "This model is currently experiencing high demand.",
+                "status": "UNAVAILABLE",
+            }
+        },
+    )
+    fake_sdk = _FakeSDKClient([unavailable, _recorded_response("SELECT 1")])
+    sleeps: list[float] = []
+    client = GeminiClient(
+        model="gemini-3.5-flash-lite",
+        sdk_client=fake_sdk,
+        max_retries=3,
+        base_delay_s=1.0,
+        sleep_fn=sleeps.append,
+    )
+
+    response = client.generate([LLMMessage(role="user", content="ping")])
+
+    assert response.text == "SELECT 1"
+    assert sleeps == [1.0]
+    assert len(fake_sdk.models.calls) == 2
+
+
+def test_gemini_client_retries_transient_remote_protocol_disconnect() -> None:
+    disconnect = httpx2.RemoteProtocolError("Server disconnected without sending a response.")
+    fake_sdk = _FakeSDKClient([disconnect, _recorded_response("SELECT 1")])
+    sleeps: list[float] = []
+    client = GeminiClient(
+        model="gemini-3.5-flash-lite",
+        sdk_client=fake_sdk,
+        max_retries=3,
+        base_delay_s=1.0,
+        sleep_fn=sleeps.append,
+    )
+
+    response = client.generate([LLMMessage(role="user", content="ping")])
+
+    assert response.text == "SELECT 1"
+    assert sleeps == [1.0]
+    assert len(fake_sdk.models.calls) == 2

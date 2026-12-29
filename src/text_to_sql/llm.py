@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -29,19 +30,25 @@ LLMProvider = Literal["gemini", "ollama"]
 SUPPORTED_PROVIDERS: tuple[LLMProvider, ...] = get_args(LLMProvider)
 
 _TRANSPORT_EXCEPTIONS: list[type[Exception]] = [OSError, TimeoutError]
+_RETRYABLE_TRANSPORT_EXCEPTIONS: list[type[Exception]] = []
 try:
     import httpx2
 
     _TRANSPORT_EXCEPTIONS.append(httpx2.HTTPError)
+    _RETRYABLE_TRANSPORT_EXCEPTIONS.append(httpx2.RemoteProtocolError)
 except ImportError:
     pass
 try:
     import httpx  # type: ignore[import-not-found]
 
     _TRANSPORT_EXCEPTIONS.append(httpx.HTTPError)
+    _RETRYABLE_TRANSPORT_EXCEPTIONS.append(httpx.RemoteProtocolError)
 except ImportError:
     pass
 _TRANSPORT_EXCEPTION_TUPLE: tuple[type[Exception], ...] = tuple(_TRANSPORT_EXCEPTIONS)
+_RETRYABLE_TRANSPORT_EXCEPTION_TUPLE: tuple[type[Exception], ...] = tuple(
+    _RETRYABLE_TRANSPORT_EXCEPTIONS
+)
 
 
 @dataclass(frozen=True)
@@ -119,8 +126,33 @@ class _GenAIClientProtocol(Protocol):
     def models(self) -> _GenAIModelsProtocol: ...
 
 
+_RETRY_IN_RE = re.compile(r"retry in\s+(\d+(?:\.\d+)?)s", re.IGNORECASE)
+_RETRY_DELAY_RE = re.compile(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", re.IGNORECASE)
+_MAX_RETRY_DELAY_S = 65.0
+
+
+_TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({500, 502, 503, 504})
+
+
 def _is_rate_limit(exc: genai_errors.APIError) -> bool:
     return exc.code == 429 or "RESOURCE_EXHAUSTED" in str(exc)
+
+
+def _is_transient_server_error(exc: genai_errors.APIError) -> bool:
+    return exc.code in _TRANSIENT_HTTP_CODES or "UNAVAILABLE" in str(exc)
+
+
+def _extract_retry_delay_s(exc: genai_errors.APIError) -> float | None:
+    text = str(exc)
+    delays: list[float] = []
+    for pattern in (_RETRY_IN_RE, _RETRY_DELAY_RE):
+        for match in pattern.finditer(text):
+            value = float(match.group(1))
+            if math.isfinite(value) and value > 0:
+                delays.append(min(value, _MAX_RETRY_DELAY_S))
+    if not delays:
+        return None
+    return max(delays) + 0.5
 
 
 def _parse_tool_response_payload(raw_content: str) -> dict[str, Any]:
@@ -225,8 +257,8 @@ class GeminiClient:
         api_key: str | None = None,
         model: str = DEFAULT_GEMINI_MODEL,
         sdk_client: _GenAIClientProtocol | None = None,
-        max_retries: int = 3,
-        base_delay_s: float = 1.0,
+        max_retries: int = 5,
+        base_delay_s: float = 2.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         cleaned_model = model.strip()
@@ -289,16 +321,35 @@ class GeminiClient:
                 )
                 break
             except genai_errors.APIError as exc:
-                if _is_rate_limit(exc):
+                is_rl = _is_rate_limit(exc)
+                if is_rl or _is_transient_server_error(exc):
                     if attempt >= self._max_retries:
-                        raise LLMRateLimitError(
-                            f"Gemini API rate-limited after {self._max_retries} retries: {exc}"
+                        if is_rl:
+                            raise LLMRateLimitError(
+                                f"Gemini API rate-limited after {self._max_retries} retries: {exc}"
+                            ) from exc
+                        raise LLMError(
+                            f"Gemini API error ({exc.code}) after {self._max_retries} retries: {exc}"
                         ) from exc
-                    delay = self._base_delay_s * (2**attempt)
+                    exp_delay = self._base_delay_s * (2**attempt)
+                    server_delay = _extract_retry_delay_s(exc)
+                    delay = (
+                        max(exp_delay, server_delay)
+                        if server_delay is not None
+                        else exp_delay
+                    )
                     self._sleep(delay)
                     attempt += 1
                     continue
                 raise LLMError(f"Gemini API error ({exc.code}): {exc}") from exc
+            except _RETRYABLE_TRANSPORT_EXCEPTION_TUPLE as exc:
+                if attempt >= self._max_retries:
+                    raise LLMError(
+                        f"Gemini network error after {self._max_retries} retries: {exc}"
+                    ) from exc
+                self._sleep(self._base_delay_s * (2**attempt))
+                attempt += 1
+                continue
             except _TRANSPORT_EXCEPTION_TUPLE as exc:
                 raise LLMError(f"Gemini network error: {exc}") from exc
 
