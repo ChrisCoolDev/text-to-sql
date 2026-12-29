@@ -2,31 +2,31 @@
 
 ## Problem
 
-Répondre à des questions métier ad hoc sur la base de données de crowd-investing (`connector360`) demande aujourd'hui de maîtriser manuellement un schéma relationnel complexe (utilisateurs, profils, portefeuilles, KYC, projets, investissements, transactions, statuts, abonnements, événements, paiements). Toute aide automatisée pour interroger ces données reste inutilisable en confiance tant qu'on ne peut pas observer et quantifier objectivement à quelle fréquence, sur quels types de questions et de quelle manière elle produit une réponse fausse.
+Answering ad-hoc business questions over the crowd-investing database (`connector360`) currently requires manually mastering a complex relational schema (users, profiles, wallets, KYC, projects, investments, transactions, membership tiers, subscriptions, events, payouts). Any automated assistant for querying this data remains unusable in confidence until one can objectively observe and quantify how often, on which types of questions, and in what exact ways it produces a wrong answer.
 
 ## Invariants
 
-- Exécution strictement en lecture seule sur la base (cassé si : une requête générée modifie des données, altère le schéma ou laisse un effet de bord dans PostgreSQL).
-- Vérité mesurée par exécution réelle sur PostgreSQL contre un oracle métier, jamais par comparaison textuelle du SQL (cassé si : deux requêtes SQL équivalentes produisent un faux négatif, ou si une requête syntaxiquement valide renvoyant un résultat faux est comptée juste).
-- Mesures reproductibles et horodatées sur un jeu de données figé (cassé si : deux runs identiques ne sont pas comparables, ou si un run modifie l'état de la base entre deux questions ou entre deux exécutions).
-- Isolation totale du dépôt source `connector360-api` (cassé si : un fichier de `connector360-api` est modifié par ce projet).
+- Strictly read-only execution against the database (broken if: a generated query modifies data, alters the schema, or leaves any side effect in PostgreSQL).
+- Ground truth measured by real execution on PostgreSQL against a business oracle, never by textual SQL comparison (broken if: two equivalent SQL queries produce a false negative, or a syntactically valid query returning the wrong result is counted as correct).
+- Reproducible, timestamped measurements over a frozen dataset (broken if: two identical runs are not comparable, or a run mutates database state between questions or between executions).
+- Complete isolation from the source `connector360-api` repository (broken if: any file in `connector360-api` is modified by this project).
 
 ## Non-goals
 
-- Interface web, dashboard ou serveur HTTP de production.
-- Support multi-SGBD (PostgreSQL uniquement ; pas de MySQL ni de SQLite).
-- Fine-tuning de modèle de langage.
-- Authentification multi-tenant, gestion des droits applicatifs ou déploiement cloud.
-- Génération de graphiques ou d'analyses narratives au-delà du SQL et de son résultat tabulaire.
+- Web UI, graphical dashboard, or production HTTP API server.
+- Multi-DBMS support (PostgreSQL only; no MySQL or SQLite).
+- Language model fine-tuning.
+- Multi-tenant authentication, application-level access control, or cloud deployment.
+- Chart generation or narrative BI analyses beyond the generated SQL and its tabular result.
 
 ## Done
 
-- Une commande locale prend une question métier en langage naturel, produit une requête SQL, l'exécute contre l'instance PostgreSQL Docker chargée avec le schéma `connector360` traduit en Postgres et son jeu de données figé, et affiche le SQL ainsi que le résultat.
-- Une commande locale exécute le harnais d'évaluation sur un jeu de questions de référence (avec résultats attendus) contre cette même instance PostgreSQL et produit un rapport chiffré horodaté indiquant le taux de réussite global, la répartition des erreurs par catégorie et le détail des cas en échec.
+- A local command takes a natural-language business question, produces a SQL query, executes it against the local Docker PostgreSQL instance loaded with the `connector360` schema translated to PostgreSQL and its frozen dataset, and displays the SQL along with its result.
+- A local command runs the evaluation harness over a reference benchmark of questions (with expected results) against that same PostgreSQL instance and produces a timestamped quantitative report showing the overall pass rate, the error breakdown by category, and the details of failing cases.
 
 ## Constraints
 
-- **Time:** Projet personnel d'apprentissage sans échéance fixe, mené par sessions.
-- **Money:** 0 € de dépense supplémentaire (free tier ou crédits inclus dans l'abonnement Google AI Pro via Google AI Studio, ou modèle local via Ollama sur Apple M1 / 8 Go RAM).
-- **Stack:** Python + PostgreSQL via Docker (schéma issu des migrations Laravel MySQL 8 de `connector360-api`, traduit en PostgreSQL dans ce dépôt).
-- **Refuse:** Utiliser SQLite en substitut de PostgreSQL ; utiliser un framework agentique opaque qui masque les concepts ; évaluer uniquement de façon subjective (ex. LLM-as-a-judge seul) sans exécution réelle contre PostgreSQL.
+- **Time:** Personal learning project with no fixed deadline, conducted across sessions.
+- **Money:** €0 additional spend (free tier or credits included in Google AI Pro via Google AI Studio, or a local model via Ollama on Apple M1 / 8 GB RAM).
+- **Stack:** Python + PostgreSQL via Docker (schema translated into PostgreSQL in this repository from the Laravel MySQL 8 migrations of `connector360-api`).
+- **Refuse:** Using SQLite as a PostgreSQL substitute; using an opaque agentic framework that hides core concepts; evaluating solely via subjective judgement (e.g., LLM-as-a-judge alone) without real execution against PostgreSQL.

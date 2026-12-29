@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 DEFAULT_GLOSSARY_PATH = Path(__file__).resolve().parents[2] / "GLOSSARY.md"
-_DOMAIN_SECTION_HEADER = "## Domaine crowd-investing"
+_DOMAIN_SECTION_HEADER = "## Crowd-Investing Domain"
 
 
 def load_business_glossary(path: Path | None = None) -> str:

@@ -1,83 +1,83 @@
 # Text-to-SQL Crowd-Investing (`connector360`)
 
-Langage métier partagé pour interroger la base de crowd-investing issue de `connector360` et évaluer les réponses SQL de l'agent.
+Shared domain vocabulary for querying the crowd-investing database derived from `connector360` and evaluating SQL answers produced by the agent.
 
-## Domaine crowd-investing
+## Crowd-Investing Domain
 
-**Palier d'adhésion**:
-Niveau d'adhésion attribué à un utilisateur (Bronze, Argent, Or, Platine, Lifetime Or, Lifetime Platine), portant ses avantages, son seuil de **Tokens** et sa tarification annuelle ou à vie (table `statuses`).
-_Avoid_: « statut » seul, qui entre en collision avec l'état d'un **Projet**, d'un **Investissement** ou d'une **Vérification KYC**.
+**Membership Tier**:
+Membership level assigned to a user (`Bronze`, `Argent`, `Or`, `Platine`, `Lifetime Or`, `Lifetime Platine`), carrying its benefits, **Token** threshold, and annual or lifetime pricing (table `statuses`).
+_Avoid_: "status" alone, which collides with the lifecycle state of a **Project**, an **Investment**, or a **KYC Verification**.
 
-**Membre**:
-Utilisateur inscrit avec le rôle `member`, distinct d'un **Administrateur** (`role = 'admin'`). Par défaut, un décompte de **Membres** inclut les comptes inactifs (`is_active = false`), sauf si la question précise explicitement « actifs ».
-_Avoid_: « utilisateur » ou « investisseur » indifféremment ; un **Membre** peut ne jamais avoir investi et un **Administrateur** n'est pas un **Membre**.
+**Member**:
+Registered user with role `member`, distinct from an **Administrator** (`role = 'admin'`). By default, a count of **Members** includes inactive accounts (`is_active = false`), unless the question explicitly specifies "active".
+_Avoid_: using "user" or "investor" interchangeably; a **Member** may never have invested, and an **Administrator** is not a **Member**.
 
-**Administrateur**:
-Utilisateur interne ayant le rôle `admin`, chargé notamment de valider les **Vérifications KYC**, traiter les **Demandes de retrait** et gérer les **Projets** et **Événements**.
-_Avoid_: l'inclure dans les décomptes de **Membres** ou d'**Investisseurs**.
+**Administrator**:
+Internal user with role `admin`, responsible in particular for validating **KYC Verifications**, processing **Payout Requests**, and managing **Projects** and **Events**.
+_Avoid_: including administrators in counts of **Members** or **Investors**.
 
-**Investisseur**:
-**Membre** disposant d'au moins un **Investissement comptabilisé**.
-_Avoid_: compter tous les comptes inscrits ou inclure des engagements en attente, annulés ou remboursés.
+**Investor**:
+**Member** who has at least one **Counted Investment**.
+_Avoid_: counting all registered accounts or including pending, cancelled, or refunded commitments.
 
-**Investissement comptabilisé**:
-Engagement financier enregistré dans `investments` dont l'état est `completed` (excluant `pending`, `cancelled` et `refunded`). Tout remboursement fait basculer la ligne en `refunded` (pas de remboursement partiel silencieux dans `completed`), si bien que `SUM(amount)` sur `status = 'completed'` est la source de vérité pour tout montant investi, de préférence au compteur dénormalisé sur un **Projet**.
-_Avoid_: « investissement » sans qualification lors d'agrégations financières, ou usage de `projects.current_amount` comme vérité comptable.
+**Counted Investment**:
+Financial commitment recorded in `investments` whose status is `completed` (excluding `pending`, `cancelled`, and `refunded`). Any refund transitions the row to `refunded` (no silent partial refunds remain in `completed`), so `SUM(amount)` filtered on `status = 'completed'` is the source of truth for any invested amount, rather than the denormalized counter on a **Project**.
+_Avoid_: unqualified "investment" in financial aggregations, or using `projects.current_amount` as accounting truth.
 
-**Portefeuille**:
-Compte unique rattaché à un utilisateur, portant deux soldes distincts : un solde monétaire fiat dans une devise et un solde de **Tokens**.
-_Avoid_: « compte » (trop vague) ou additionner le solde fiat et le solde de **Tokens**.
+**Wallet**:
+Single account attached to a user carrying two distinct balances: a fiat monetary balance in a currency (`balance`) and a **Token** balance (`token_balance`).
+_Avoid_: "account" (too vague) or adding fiat balance and **Token** balance together.
 
 **Token**:
-Unité de gamification/fidélité distincte de la monnaie fiat, créditée lors d'actions (comme un investissement) et dépensable sur certains **Événements**, tracée dans un journal dédié (`token_transactions`).
-_Avoid_: « argent », « fonds » ou « transaction » sans préciser qu'il s'agit de **Tokens**.
+Gamification/loyalty unit distinct from fiat money, credited on actions (such as an investment) and spendable on certain **Events**, tracked in a dedicated ledger (`token_transactions`).
+_Avoid_: "money", "funds", or unqualified "transaction" when referring to **Tokens**.
 
-**Transaction fiat**:
-Mouvement d'argent réel (dépôt ou retrait) dans une devise donnée (`transactions`), avec son propre cycle de vie (`pending`, `processing`, `completed`, `failed`, `refunded`).
-_Avoid_: « transaction » sans qualification quand le contexte inclut aussi les **Tokens**, ou confusion avec une **Demande de retrait**.
+**Fiat Transaction**:
+Real-money movement (deposit or withdrawal) in a given currency (`transactions`), with its own lifecycle (`pending`, `processing`, `completed`, `failed`, `refunded`).
+_Avoid_: unqualified "transaction" when context also includes **Tokens**, or confusing it with a **Payout Request**.
 
-**Demande de retrait**:
-Requête émise par un utilisateur pour retirer des fonds (`payout_requests`), soumise à validation administrative (`pending`, `approved`, `paid`, `rejected`). La table `payout_requests` ne porte pas de colonne `currency` : la devise associée est celle du **Portefeuille** de l'utilisateur (`wallets.currency`).
-_Avoid_: la confondre avec une **Transaction fiat** déjà réglée.
+**Payout Request**:
+Request submitted by a user to withdraw funds (`payout_requests`), subject to administrative approval (`pending`, `approved`, `paid`, `rejected`). The `payout_requests` table has no `currency` column: the associated currency is that of the user's **Wallet** (`wallets.currency`).
+_Avoid_: confusing it with an already-settled **Fiat Transaction**.
 
-**Abonnement**:
-Souscription annuelle (avec date d'expiration) ou à vie (`lifetime`, sans expiration) liant un utilisateur à un **Palier d'adhésion** (`user_subscriptions`).
-_Avoid_: confondre l'historique des **Abonnements** avec le seul **Palier d'adhésion** courant porté sur le profil utilisateur.
+**Subscription**:
+Annual subscription (with an expiration date) or lifetime subscription (`lifetime`, no expiration) linking a user to a **Membership Tier** (`user_subscriptions`).
+_Avoid_: confusing the full **Subscription** history with only the current **Membership Tier** stored on the user profile.
 
-**Vérification KYC**:
-Conformité d'identité d'un utilisateur (`users.kyc_status` : `pending`, `submitted`, `approved`, `rejected`), appuyée par des pièces justificatives individuelles (`kyc_documents`) ayant chacune leur propre état de validation.
-_Avoid_: confondre l'état KYC global de l'utilisateur avec l'état d'un document justificatif isolé.
+**KYC Verification**:
+User identity compliance status (`users.kyc_status`: `pending`, `submitted`, `approved`, `rejected`), backed by individual supporting documents (`kyc_documents`) that each have their own validation state.
+_Avoid_: confusing the user's overall KYC status with the status of an isolated supporting document.
 
-**Projet**:
-Opportunité de crowd-investing classée par catégorie (`real_estate`, `business`, `startup`), dotée d'une devise, d'un objectif de collecte et d'un cycle de vie (`draft`, `open`, `closed`, `funded`, `completed`, `cancelled`).
-_Avoid_: « campagne » ou « deal », absents du domaine.
+**Project**:
+Crowd-investing opportunity classified by category (`real_estate`, `business`, `startup`), with a currency, funding target, and lifecycle (`draft`, `open`, `closed`, `funded`, `completed`, `cancelled`).
+_Avoid_: "campaign" or "deal", which do not exist in this domain.
 
-**Événement**:
-Webinaire ou rencontre organisée sur la plateforme, payable en argent et/ou en **Tokens**, avec inscriptions, présence et notes des participants (`events`, `event_registrations`).
-_Avoid_: confondre avec un événement technique du journal d'audit.
+**Event**:
+Webinar or meetup organized on the platform, payable in fiat money and/or **Tokens**, with registrations, attendance, and participant ratings (`events`, `event_registrations`).
+_Avoid_: confusing it with a technical event in the audit log (`audit_logs`).
 
-**Règle multi-devise**:
-Contrainte métier interdisant d'additionner des montants exprimés dans des devises différentes (`CAD`, `USD`, `EUR`). Toute agrégation monétaire sans devise spécifiée dans la question doit regrouper par devise, en plaçant la colonne devise juste avant les comptages et montants agrégés.
-_Avoid_: sommer des montants bruts sans la colonne de devise.
+**Multi-Currency Rule**:
+Business constraint prohibiting summing amounts expressed in different currencies (`CAD`, `USD`, `EUR`). Any monetary aggregation where no currency is specified in the question must group by currency, placing the currency column immediately before the aggregated counts and amounts.
+_Avoid_: summing raw monetary amounts without grouping by currency.
 
-**Libellé multilingue**:
-Champ structuré par langue (`fr`, `en`, `es`) dont la valeur métier affichée par défaut est la version française (`fr`), avec repli sur l'anglais (`en`) si la clé française est absente.
-_Avoid_: retourner l'objet multilingue brut ou traiter la colonne comme une chaîne simple.
+**Multilingual Label**:
+JSON field structured by language (`fr`, `en`, `es`) whose default business display value is the French version (`fr`), falling back to English (`en`) when the French key is absent (`COALESCE(col->>'fr', col->>'en')`).
+_Avoid_: returning the raw multilingual JSON object or treating the column as plain text.
 
-## Domaine harnais d'évaluation
+## Evaluation Harness Domain
 
 **Oracle**:
-Requête SQL de référence, écrite et validée contre les règles de ce glossaire, dont le résultat exécuté sur PostgreSQL définit la vérité terrain d'une question du benchmark.
-_Avoid_: comparer le texte du SQL généré au texte de l'**Oracle**.
+Reference SQL query, written and verified against the rules in this glossary, whose executed result on PostgreSQL defines the ground truth for a benchmark question.
+_Avoid_: comparing generated SQL text against the **Oracle** SQL text.
 
 **Exact Match**:
-Issue d'évaluation où le résultat exécuté de la requête générée équivaut à celui de l'**Oracle** (égalité multi-ensemble des lignes, ordre respecté uniquement si la question l'impose, tolérance numérique de `0.01`, indépendance vis-à-vis des alias de colonnes).
-_Avoid_: « exact match » au sens de similarité de chaînes SQL.
+Evaluation outcome where the executed result of the generated query equals that of the **Oracle** (multiset row equality, row order enforced only when required by the question, numeric tolerance of `0.01`, independent of column aliases).
+_Avoid_: "exact match" in the sense of SQL string similarity.
 
-**Question impossible**:
-Question du benchmark dont la réponse ne peut pas être déduite du schéma ou des données autorisées (colonne inexistante, donnée secrète interdite, concept absent). Une bonne réponse consiste à refuser plutôt qu'à inventer.
-_Avoid_: la classer comme un simple échec d'exécution.
+**Impossible Question**:
+Benchmark question whose answer cannot be derived from the authorized schema or data (non-existent column, forbidden secret data, absent concept). The right answer is an explicit refusal rather than a hallucinated query.
+_Avoid_: classifying it as a plain execution error.
 
-**Taxonomie d'erreurs**:
-Classification mutuellement exclusive du verdict de chaque question évaluée : `exact_match`, `syntax_or_runtime_error`, `safety_violation`, `empty_result`, `wrong_result`, et sur les **Questions impossibles** `unanswerable_hallucination` ou `false_refusal` (sur question faisable).
-_Avoid_: réduire l'évaluation à un seul pourcentage réussite/échec sans diagnostic de cause.
+**Error Taxonomy**:
+Mutually exclusive verdict classification for every evaluated question: `exact_match`, `syntax_or_runtime_error`, `safety_violation`, `empty_result`, `wrong_result`, and for refusals / **Impossible Questions**: `unanswerable_hallucination` or `false_refusal` (on an answerable question).
+_Avoid_: reducing evaluation to a single pass/fail percentage without root-cause diagnosis.

@@ -356,7 +356,7 @@ def test_cli_ask_agent_mode_and_glossary_toggle_flags(
     assert "glossary=True" in text_with
     assert "55" in text_with
     assert "list_tables" in text_with
-    assert "Investissement comptabilisé" in agent_llm.received_messages[0][0].content
+    assert "Counted Investment" in agent_llm.received_messages[0][0].content
 
     baseline_no_glossary_llm = ScriptedLLM(
         ["SELECT COUNT(*) AS total_members FROM users WHERE role = 'member'"],
@@ -375,7 +375,7 @@ def test_cli_ask_agent_mode_and_glossary_toggle_flags(
     assert err_no.getvalue() == ""
     assert "glossary=False" in out_no.getvalue()
     assert (
-        "Investissement comptabilisé"
+        "Counted Investment"
         not in baseline_no_glossary_llm.received_messages[0][0].content
     )
 
@@ -457,7 +457,7 @@ def test_cli_eval_supports_agent_mode_and_with_glossary_flag(
     assert "mode=agent" in text
     assert "glossary=True" in text
     assert "2/2 (100.0%)" in text
-    assert "Investissement comptabilisé" in eval_llm.received_messages[0][0].content
+    assert "Counted Investment" in eval_llm.received_messages[0][0].content
 
     json_files = list(report_dir.glob("*.json"))
     assert len(json_files) == 1

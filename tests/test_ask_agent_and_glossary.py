@@ -355,15 +355,15 @@ def test_ask_glossary_toggle_injects_business_rules_and_records_config(
     prompt_without = "\n".join(msg.content for msg in llm_without.received_messages[0])
     prompt_with = "\n".join(msg.content for msg in llm_with.received_messages[0])
 
-    assert "Investissement comptabilisé" not in prompt_without
-    assert "Règle multi-devise" not in prompt_without
+    assert "Counted Investment" not in prompt_without
+    assert "Multi-Currency Rule" not in prompt_without
 
-    assert "Investissement comptabilisé" in prompt_with
-    assert "Règle multi-devise" in prompt_with
-    assert "Libellé multilingue" in prompt_with
-    assert "Palier d'adhésion" in prompt_with
+    assert "Counted Investment" in prompt_with
+    assert "Multi-Currency Rule" in prompt_with
+    assert "Multilingual Label" in prompt_with
+    assert "Membership Tier" in prompt_with
     # Evaluation-harness section must not leak into SQL generation prompt
-    assert "Taxonomie d'erreurs" not in prompt_with
+    assert "Error Taxonomy" not in prompt_with
 
 
 def test_ask_agent_reuses_last_successful_sql_on_prose_final_answer_and_not_after_subsequent_error(
@@ -450,7 +450,7 @@ def test_ask_agent_reuses_last_successful_sql_on_prose_final_answer_and_not_afte
 def test_load_business_glossary_rejects_empty_domain_section(tmp_path: Path) -> None:
     empty_section = tmp_path / "GLOSSARY.md"
     empty_section.write_text(
-        "# Title\n\n## Domaine crowd-investing\n\n## Domaine harnais d'évaluation\nSome text\n",
+        "# Title\n\n## Crowd-Investing Domain\n\n## Evaluation Harness Domain\nSome text\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="empty"):
